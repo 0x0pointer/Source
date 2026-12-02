@@ -12,8 +12,8 @@ Index = a single SQLite file:
   chunks_fts  FTS5 keyword index (exact terms: identifiers, error codes, flags)
 
 Search = vector cosine + FTS5 BM25, fused with Reciprocal Rank Fusion. Semantic
-search finds "how do I roll back a failed migration"; keyword search finds an exact
-token like "ERR_CONN_4021". You want both.
+search finds "how do I roll back a failed migration"; keyword search finds exact
+identifiers or error codes. You want both.
 """
 from __future__ import annotations
 
@@ -308,9 +308,9 @@ def build(vault: Path, db_path: Path, model: str, exts: set[str], cache_dir: Pat
     embeddings; only new/changed files are re-embedded. `full=True` forces a rebuild.
     `embedder` may be injected (tests) to avoid loading the real model."""
     vault = vault.expanduser().resolve()
+    if not vault.is_dir():
+        raise SystemExit(f"vault is not a directory: {vault}")
     files = list(iter_files(vault, exts))
-    if not files:
-        raise SystemExit(f"no {sorted(exts)} files under {vault}")
 
     old = None if full else _load_reusable(db_path, model, reranker)
     own_embedder = embedder is None
@@ -405,14 +405,17 @@ class Index:
         self.mat = (np.vstack([np.frombuffer(r[5], dtype=np.float32) for r in rows])
                     if rows else np.zeros((0, self.meta.get("dim", 1) or 1), dtype=np.float32))
         # An injected embedder (tests) also skips the reranker, which would need the model.
-        self.emb = embedder or Embedder(self.meta["model"], cache_dir, offline=offline)
+        self.emb = None if not rows else (embedder or Embedder(self.meta["model"], cache_dir, offline=offline))
         rr = self.meta.get("reranker", "none")   # older indexes have no reranker entry
-        self.reranker = Reranker(rr, cache_dir, offline=offline) if rr != "none" and embedder is None else None
+        self.reranker = (Reranker(rr, cache_dir, offline=offline)
+                         if rows and rr != "none" and embedder is None else None)
 
     def close(self):
         self.con.close()
 
     def _vector(self, q: str, k: int) -> list[int]:
+        if not len(self.rows) or self.emb is None:
+            return []
         scores = self.mat @ self.emb.query(q)
         return list(np.argsort(-scores)[:k])
 
@@ -434,6 +437,8 @@ class Index:
         Stage 2 (if a reranker is installed): cross-encoder re-scores the top RERANK_POOL.
         path_filter keeps only notes whose path contains it; tags keeps only chunks whose
         frontmatter tags include ALL of the requested tags."""
+        if not self.rows:
+            return []
         pool = max(k * 4, RERANK_POOL)
         fused: dict[int, float] = {}
         if mode in ("hybrid", "vector"):

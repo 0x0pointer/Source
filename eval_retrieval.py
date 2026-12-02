@@ -19,14 +19,47 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 import source_rag as R  # noqa: E402
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--questions", default=str(R.HERE / "eval" / "questions.json"))
-ap.add_argument("--rerankers", default=R.DEFAULT_RERANKER)
-ap.add_argument("--verbose", "-v", action="store_true", help="print every miss")
-a = ap.parse_args()
 
-qs = [q for q in json.loads(Path(a.questions).read_text()) if q.get("ok", True)]
-idx = R.Index()
+def make_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--questions", default=str(R.HERE / "eval" / "questions.json"))
+    ap.add_argument("--rerankers", default=R.DEFAULT_RERANKER)
+    ap.add_argument("--verbose", "-v", action="store_true", help="print every miss")
+    return ap
+
+
+def load_questions(path: Path) -> tuple[list[dict], str | None, int]:
+    if not path.exists() or path.stat().st_size == 0:
+        return [], f"no evaluation questions: {path}", 0
+
+    try:
+        raw = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        return [], f"could not parse questions JSON: {exc}", 1
+
+    if not isinstance(raw, list):
+        return [], "questions file must contain a JSON list", 1
+
+    questions = []
+    required = ("query", "kind", "expected_path", "expected_heading")
+    for i, q in enumerate(raw, 1):
+        if not isinstance(q, dict):
+            return [], f"question {i} must be a JSON object", 1
+        if "ok" in q and not isinstance(q["ok"], bool):
+            return [], f"question {i} field 'ok' must be a boolean", 1
+        if not q.get("ok", True):
+            continue
+        for field in required:
+            if not isinstance(q.get(field), str) or not q[field].strip():
+                return [], f"question {i} field {field!r} must be a non-empty string", 1
+        if "also_acceptable" in q:
+            alts = q["also_acceptable"]
+            if not isinstance(alts, list) or not all(isinstance(alt, str) for alt in alts):
+                return [], f"question {i} field 'also_acceptable' must be a list of strings", 1
+        questions.append(q)
+    if not questions:
+        return [], f"no evaluation questions: {path}", 0
+    return questions, None, 0
 
 
 def norm(s: str) -> str:
@@ -43,7 +76,7 @@ def is_hit(q, h) -> bool:
     return any(h["path"] == p and (last == norm(hd) or norm(hd) in norm(h["heading"])) for p, hd in targets)
 
 
-def run(name, **kw):
+def run(idx: R.Index, qs: list[dict], *, verbose: bool, name: str, **kw):
     hits1 = hits3 = 0
     mrr = 0.0
     chars = 0
@@ -64,17 +97,32 @@ def run(name, **kw):
     kinds = "  ".join(f"{k}:{sum(v)}/{len(v)}" for k, v in sorted(by_kind.items()))
     print(f"{name:42s} hit@1 {hits1 / n:5.0%}  hit@3 {hits3 / n:5.0%}  MRR {mrr / n:.2f}  "
           f"{(time.time() - t0) / n * 1000:5.0f} ms/q  ~{chars / n / 4:4.0f} tok@3   [{kinds}]")
-    if a.verbose:
+    if verbose:
         for q, res in misses:
             print(f"    MISS [{q['kind']}] {q['query']!r}\n         want {q['expected_path']} › {q['expected_heading']}")
             for h in res:
                 print(f"         got  {h['path']} › {h['heading'].split(' > ')[-1] if h['heading'] else '(top)'}")
 
 
-print(f"{len(qs)} questions · index: {idx.meta['chunks']} chunks · embed model {idx.meta['model']}\n")
-run("keyword only (BM25)", mode="keyword", rerank=False)
-run("vector only", mode="vector", rerank=False)
-run("hybrid (RRF), no rerank", mode="hybrid", rerank=False)
-for rr in a.rerankers.split(","):
-    idx.reranker = R.Reranker(rr, offline=True)
-    run(f"hybrid + rerank {rr.split('/')[-1]}", mode="hybrid", rerank=True)
+def main(argv=None):
+    a = make_parser().parse_args(argv)
+    questions_path = Path(a.questions)
+    qs, message, code = load_questions(questions_path)
+    if message:
+        print(message)
+    if code != 0 or not qs:
+        return code
+
+    idx = R.Index()
+    print(f"{len(qs)} questions · index: {idx.meta['chunks']} chunks · embed model {idx.meta['model']}\n")
+    run(idx, qs, verbose=a.verbose, name="keyword only (BM25)", mode="keyword", rerank=False)
+    run(idx, qs, verbose=a.verbose, name="vector only", mode="vector", rerank=False)
+    run(idx, qs, verbose=a.verbose, name="hybrid (RRF), no rerank", mode="hybrid", rerank=False)
+    for rr in a.rerankers.split(","):
+        idx.reranker = R.Reranker(rr, offline=True)
+        run(idx, qs, verbose=a.verbose, name=f"hybrid + rerank {rr.split('/')[-1]}", mode="hybrid", rerank=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,18 +2,17 @@
 
 Local, offline search over a folder of Markdown notes, for Claude Code / opencode / any MCP client.
 
-This is a **skeleton**: a working tool plus an empty-but-structured example vault, meant to be copied
-and pointed at your own notes. The notes in `source/` are a plain folder of Markdown (it also opens as
-an [Obsidian](https://obsidian.md) vault, but Obsidian isn't needed). Source turns that folder
-into a small search index. A coding agent can then ask *"how do I verify a fix actually worked?"* in
-the middle of a task and get back the two or three note sections that answer it, with their source —
-a few hundred tokens instead of reading every note.
+Point Source at your own vault (the default is `./source/`) and it turns that folder into a small
+search index. The notes are plain Markdown files; they also open as an
+[Obsidian](https://obsidian.md) vault, but Obsidian isn't needed. A coding agent can then ask a
+question in the middle of a task and get back the two or three note sections that answer it, with
+their source — a few hundred tokens instead of reading every note.
 
 - **Private:** notes never leave the machine. No API keys, no cloud, no telemetry. The only network
   access is a one-time model download from Hugging Face during the first build.
 - **Small:** a few hundred lines of Python, two local models (~152 MB) and one SQLite file.
 - **Incremental:** editing one note and rebuilding only re-embeds that note.
-- **Measured:** ship a question set in `eval/questions.json` and `eval_retrieval.py` tells you how
+- **Measured:** keep a question set in `eval/questions.json` and `eval_retrieval.py` tells you how
   often the right section comes back — so you can tune retrieval for *your* notes, not guess.
 
 ## How it works (short version)
@@ -34,8 +33,8 @@ question ─▶ search_notes()
 ```
 
 Hybrid search matters because the two halves catch different things: meaning search finds *"roll back
-a failed migration"* when the note says *"revert a broken deploy"*; keyword search finds an exact
-token like `ERR_CONN_4021`. You want both, then a reranker to order what's left.
+a failed migration"* when the note says *"revert a broken deploy"*; keyword search finds exact
+identifiers and error codes. You want both, then a reranker to order what's left.
 
 ## Install
 
@@ -46,7 +45,7 @@ everything after that runs offline.
 git clone <your-remote>/source-rag.git ~/source-rag && cd ~/source-rag
 make install                            # creates .venv and installs deps
 make build                              # downloads models once (~152 MB), then indexes in seconds
-make query Q="how do I verify a fix worked"
+make query Q="your question here"
 ```
 
 Prefer to do it by hand, or want the `source-build` / `source-query` / `source-http` commands on your PATH?
@@ -55,7 +54,7 @@ Prefer to do it by hand, or want the `source-build` / `source-query` / `source-h
 python3 -m venv .venv
 .venv/bin/pip install -e .              # installs the package + the console scripts
 .venv/bin/source-build
-.venv/bin/source-query "how do I verify a fix worked"
+.venv/bin/source-query "your question here"
 .venv/bin/source-http --port 7801
 ```
 
@@ -87,8 +86,8 @@ claude mcp list                         # should show source ✓ connected
 }
 ```
 
-Then start a new session and ask something like *"check my notes for how to reproduce a flaky bug"*.
-The agent calls `search_notes` by itself.
+Then start a new session and ask about something in your notes. The agent calls `search_notes` by
+itself.
 
 ### Run multiple localhost instances for agent-smith
 
@@ -162,10 +161,10 @@ chunks whose frontmatter tags include all of the given tags.
 ### Terminal
 
 ```bash
-.venv/bin/python query.py "how do I verify a fix worked"
-.venv/bin/python query.py -k 5 --mode keyword "ERR_CONN_4021"
-.venv/bin/python query.py --path refs/ "reference entry shape"
-.venv/bin/python query.py --tag reference "entry shape"
+.venv/bin/python query.py "your question here"
+.venv/bin/python query.py -k 5 --mode keyword "exact token here"
+.venv/bin/python query.py --path project-a/ "your question here"
+.venv/bin/python query.py --tag reference "your question here"
 .venv/bin/python query.py --no-rerank "..."     # skip stage 2 (a little faster)
 .venv/bin/python query.py --list
 ```
@@ -183,6 +182,18 @@ Claude Code) to pick up a rebuilt index.
 
 `serve_http.py` reloads its index after every successful `/ingest`, so new notes become searchable
 without restarting the process.
+
+### Organizing your vault
+
+The default `source/` folder ships empty. A simple structure that works well for both humans and
+retrieval is:
+
+- `journal/` for per-task or per-run notes
+- `refs/` for reusable reference material
+- one or more top-level playbooks or project overviews
+
+Keep guidance you do **not** want indexed outside the vault. Source indexes `.md` and `.txt` files
+under the selected vault, skipping hidden folders such as `.obsidian/`.
 
 ### Tagging notes
 
@@ -213,10 +224,8 @@ make test               # == .venv/bin/python -m pytest
 ## Quality
 
 `eval_retrieval.py` runs the questions in `eval/questions.json` against the index and reports how
-often the right section is ranked first (`hit@1`) and in the top 3 (`hit@3`). The skeleton ships a
-handful of example questions across three kinds — **paraphrase** (deliberately avoids the note's
-words), **exact_term** (identifiers, codes) and **scenario** (describes a situation) — so you can see
-the shape. Replace them with questions about your own notes.
+often the right section is ranked first (`hit@1`) and in the top 3 (`hit@3`). The repository keeps
+that file as an empty JSON array (`[]`) until you add questions for your own notes.
 
 ```bash
 make eval               # == .venv/bin/python eval_retrieval.py -v   (-v lists every miss)
@@ -246,7 +255,7 @@ Skipped while indexing: `.obsidian/`, `.git/`, `.venv/`, `site-packages/`, `node
 ## Files
 
 ```
-source/              the vault (source of truth) — see source/README.md for its structure
+source/              default vault (source of truth for your notes)
 source_rag.py        everything: chunking, embedding, SQLite index, hybrid search, rerank
 build_index.py       builds index/source.sqlite (incremental; --full, --watch)
 query.py             terminal search (--mode, --path, --tag, --list)
@@ -254,9 +263,8 @@ mcp_server.py        MCP server (stdio) for Claude Code / opencode
 serve_http.py        stdlib localhost HTTP service (/health, /list, /search, /ingest)
 run_instance.sh      helper to launch one named HTTP instance under .venv
 eval_retrieval.py    quality benchmark
-eval/questions.json  the benchmark's questions with expected answers
+eval/questions.json  your retrieval benchmark questions (starts as [])
 tests/               unit tests (run without the ML deps, via a fake embedder)
-examples/            optional helpers (e.g. make_sample_pdf.py to try PDF indexing)
 pyproject.toml       packaging + console scripts + pytest config
 Makefile             common tasks (install, build, watch, query, test, eval, clean)
 requirements*.txt    runtime deps, and -dev adds pytest

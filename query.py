@@ -2,8 +2,8 @@
 """Search the index from a terminal.
 
     python query.py "how do I roll back a failed migration"
-    python query.py -k 8 --mode keyword "ERR_CONN_4021"
-    python query.py --tag reference "entry shape"
+    python query.py -k 8 --mode keyword "exact token here"
+    python query.py --tag reference "your question here"
     python query.py --list
 """
 import argparse
@@ -33,6 +33,9 @@ def main(argv=None):
         ap.error("give a query or --list")
 
     hits = idx.search(" ".join(a.query), a.k, a.mode, a.path, rerank=not a.no_rerank, tags=a.tag)
+    if not hits:
+        print("no matches")
+        return
     for i, h in enumerate(hits, 1):
         tag_note = f"   #{' #'.join(h['tags'].split())}" if h["tags"] else ""
         print(f"\n━━ {i}. {h['path']}  ›  {h['heading'] or '(top)'}   [{h['score']}]{tag_note}")
