@@ -79,7 +79,15 @@ def read_text(p: Path) -> str:
 
 
 _WIKILINK = re.compile(r"!?\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]")
-_LIST_ITEM = re.compile(r"\s*-\s+")
+
+
+def _list_item(line: str) -> str | None:
+    """Text of a YAML list item (`  - value`), or None when the line isn't one.
+    Plain string scan — no regex backtracking."""
+    stripped = line.lstrip()
+    if not stripped.startswith("-") or not stripped[1:2].isspace():
+        return None
+    return stripped[1:].lstrip()
 
 
 def _split_frontmatter(text: str) -> tuple[str, str]:
@@ -104,8 +112,9 @@ def _tags_from_value(rest: str, following: list[str]) -> list[str]:
         return rest.split(",")
     out = []                                            # tags:\n  - a\n  - b
     for line in following:
-        if _LIST_ITEM.match(line):
-            out.append(_LIST_ITEM.sub("", line, count=1))
+        item = _list_item(line)
+        if item is not None:
+            out.append(item)
         elif line.strip():
             break
     return out
@@ -140,7 +149,13 @@ class Chunk:
     text: str
 
 
-_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+def _heading(line: str) -> tuple[int, str] | None:
+    """(level, title) for an ATX heading line (`## Title`), else None.
+    Plain string scan — no regex backtracking."""
+    level = len(line) - len(line.lstrip("#"))
+    if not 1 <= level <= 6 or not line[level:level + 1].isspace():
+        return None
+    return level, line[level:].strip()
 
 
 def _sections(md: str):
@@ -157,15 +172,31 @@ def _sections(md: str):
     for line in md.splitlines():
         if line.lstrip().startswith(("```", "~~~")):
             in_fence = not in_fence
-        m = None if in_fence else _HEADING.match(line)
-        if m:
+        heading = None if in_fence else _heading(line)
+        if heading:
             yield from flush()
             buf = []
-            level, title = len(m.group(1)), m.group(2).strip()
+            level, title = heading
             trail = [(lv, t) for lv, t in trail if lv < level] + [(level, title)]
         else:
             buf.append(line)
     yield from flush()
+
+
+def _blank_line_blocks(body: str) -> list[str]:
+    """Split text on blank lines, keeping ``` fenced blocks in one piece."""
+    blocks, cur, in_fence = [], [], False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence and cur:
+            blocks.append("\n".join(cur))
+            cur = []
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks
 
 
 def _split_long(body: str):
@@ -173,19 +204,8 @@ def _split_long(body: str):
     if len(body) <= MAX_CHARS:
         yield body
         return
-    blocks, cur, in_fence = [], [], False
-    for line in body.splitlines():
-        if line.lstrip().startswith(("```", "~~~")):
-            in_fence = not in_fence
-        if not line.strip() and not in_fence and cur:
-            blocks.append("\n".join(cur)); cur = []
-        else:
-            cur.append(line)
-    if cur:
-        blocks.append("\n".join(cur))
-
     piece = ""
-    for b in blocks:
+    for b in _blank_line_blocks(body):
         if piece and len(piece) + len(b) + 2 > MAX_CHARS:
             yield piece
             piece = piece[-OVERLAP_CHARS:] + "\n…\n" + b
@@ -274,6 +294,12 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(path, heading, text, tokenize='unicod
 """
 
 
+def _read_only_uri(db_path: Path) -> str:
+    """SQLite URI that opens `db_path` read-only. The path is percent-encoded, so a
+    `?` or `#` in a file name stays part of the name and cannot add URI parameters."""
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
 def _load_reusable(db_path: Path, model: str, reranker: str):
     """Return {rel_path: (sha256, [(heading, text, tags, emb_bytes), ...])} from an
     existing index, but only if it's safe to reuse (same schema version, embedding
@@ -281,7 +307,7 @@ def _load_reusable(db_path: Path, model: str, reranker: str):
     if not db_path.exists():
         return None
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con = sqlite3.connect(_read_only_uri(db_path), uri=True)
     except sqlite3.OperationalError:
         return None
     try:
@@ -301,6 +327,81 @@ def _load_reusable(db_path: Path, model: str, reranker: str):
         con.close()
 
 
+def _scan_vault(vault: Path, files: list[Path], old, log):
+    """Hash every file and sort it into "reuse the stored chunks" or "needs embedding".
+    Returns (content_digest, file_hashes, reused, new_items, changed_files)."""
+    digest = hashlib.sha256()
+    file_hashes: dict[str, str] = {}
+    reused: dict[str, list] = {}       # rel -> [(heading, text, tags, emb_bytes), ...]
+    new_items: list[tuple[Chunk, str]] = []   # (chunk, space-joined tags) needing embedding
+    changed_files = 0
+
+    for p in files:
+        rel = str(p.relative_to(vault))
+        raw = p.read_bytes()
+        digest.update(raw)
+        h = hashlib.sha256(raw).hexdigest()
+        if old and rel in old and old[rel][0] == h:
+            reused[rel] = old[rel][1]
+            file_hashes[rel] = h
+            log(f"  reuse {len(old[rel][1]):4d} chunks  {rel}")
+            continue
+        try:
+            cs = chunk_file(vault, p)
+            tags = " ".join(file_tags(p))
+        except Exception as e:  # a broken PDF shouldn't kill the build
+            log(f"  ! skipped {rel}: {e}")
+            continue
+        file_hashes[rel] = h
+        changed_files += 1
+        new_items.extend((c, tags) for c in cs)
+        log(f"  {len(cs):4d} chunks  {rel}")
+    return digest.hexdigest()[:16], file_hashes, reused, new_items, changed_files
+
+
+def _embed_new(new_items: list[tuple[Chunk, str]], embedder, model: str, reranker: str,
+               cache_dir: Path, log) -> np.ndarray:
+    """Embed the new/changed chunks. Without an injected embedder this loads the real
+    model, and also fetches the reranker so later searches work offline."""
+    if not new_items:
+        return np.zeros((0, 1), dtype=np.float32)
+    own_embedder = embedder is None
+    if own_embedder:
+        log(f"embedding {len(new_items)} new/changed chunks with {model} …")
+        embedder = Embedder(model, cache_dir)
+    t0 = time.time()
+    vecs = embedder.passages([embed_input(c) for c, _ in new_items])
+    log(f"  done in {time.time() - t0:.1f}s (dim={vecs.shape[1]})")
+    if own_embedder and reranker != "none":
+        log(f"fetching reranker {reranker} (so searches work offline) …")
+        Reranker(reranker, cache_dir)
+    return vecs
+
+
+def _write_index(db_path: Path, reused: dict[str, list], new_items: list[tuple[Chunk, str]],
+                 vecs: np.ndarray, file_hashes: dict[str, str], meta: dict) -> None:
+    """Write the whole index to a temp file, then swap it in atomically."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = db_path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    con = sqlite3.connect(tmp)
+    con.executescript(SCHEMA)
+
+    rows = [(rel, heading, text, tags, emb)
+            for rel, stored in reused.items() for heading, text, tags, emb in stored]
+    rows += [(c.path, c.heading, c.text, tags, v.tobytes()) for (c, tags), v in zip(new_items, vecs)]
+    for nid, (path, heading, text, tags, emb_bytes) in enumerate(rows):
+        con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?)", (nid, path, heading, text, tags, emb_bytes))
+        con.execute("INSERT INTO chunks_fts(rowid, path, heading, text) VALUES (?,?,?,?)",
+                    (nid, path, heading, text))
+
+    con.executemany("INSERT INTO files VALUES (?,?)", list(file_hashes.items()))
+    con.executemany("INSERT INTO meta VALUES (?,?)", [(k, json.dumps(v)) for k, v in meta.items()])
+    con.commit()
+    con.close()
+    os.replace(tmp, db_path)   # atomic: a half-built index never replaces a good one
+
+
 def build(vault: Path, db_path: Path, model: str, exts: set[str], cache_dir: Path,
           log=print, reranker: str = DEFAULT_RERANKER, full: bool = False,
           embedder=None) -> dict:
@@ -313,83 +414,18 @@ def build(vault: Path, db_path: Path, model: str, exts: set[str], cache_dir: Pat
     files = list(iter_files(vault, exts))
 
     old = None if full else _load_reusable(db_path, model, reranker)
-    own_embedder = embedder is None
-
-    digest = hashlib.sha256()
-    file_hashes: dict[str, str] = {}
-    reused: dict[str, list] = {}       # rel -> [(heading, text, tags, emb_bytes), ...]
-    new_items: list[tuple[Chunk, str]] = []   # (chunk, space-joined tags) needing embedding
-    reused_files = changed_files = 0
-
-    for p in files:
-        rel = str(p.relative_to(vault))
-        raw = p.read_bytes()
-        digest.update(raw)
-        h = hashlib.sha256(raw).hexdigest()
-        if old and rel in old and old[rel][0] == h:
-            reused[rel] = old[rel][1]
-            file_hashes[rel] = h
-            reused_files += 1
-            log(f"  reuse {len(old[rel][1]):4d} chunks  {rel}")
-            continue
-        try:
-            cs = chunk_file(vault, p)
-            tags = " ".join(file_tags(p))
-        except Exception as e:  # a broken PDF shouldn't kill the build
-            log(f"  ! skipped {rel}: {e}")
-            continue
-        file_hashes[rel] = h
-        changed_files += 1
-        for c in cs:
-            new_items.append((c, tags))
-        log(f"  {len(cs):4d} chunks  {rel}")
-
-    vecs = np.zeros((0, 1), dtype=np.float32)
-    if new_items:
-        if own_embedder:
-            log(f"embedding {len(new_items)} new/changed chunks with {model} …")
-            embedder = Embedder(model, cache_dir)
-        t0 = time.time()
-        vecs = embedder.passages([embed_input(c) for c, _ in new_items])
-        log(f"  done in {time.time() - t0:.1f}s (dim={vecs.shape[1]})")
-    if own_embedder and reranker != "none" and new_items:
-        log(f"fetching reranker {reranker} (so searches work offline) …")
-        Reranker(reranker, cache_dir)
+    content_sha, file_hashes, reused, new_items, changed_files = _scan_vault(vault, files, old, log)
+    vecs = _embed_new(new_items, embedder, model, reranker, cache_dir, log)
 
     dim = int(vecs.shape[1]) if len(vecs) else next(
         (len(np.frombuffer(rows[0][3], dtype=np.float32)) for rows in reused.values() if rows), 0)
-
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = db_path.with_suffix(".tmp")
-    tmp.unlink(missing_ok=True)
-    con = sqlite3.connect(tmp)
-    con.executescript(SCHEMA)
-
-    nid = 0
-
-    def insert(path, heading, text, tags, emb_bytes):
-        nonlocal nid
-        con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?)", (nid, path, heading, text, tags, emb_bytes))
-        con.execute("INSERT INTO chunks_fts(rowid, path, heading, text) VALUES (?,?,?,?)",
-                    (nid, path, heading, text))
-        nid += 1
-
-    for rel, rows in reused.items():
-        for heading, text, tags, emb in rows:
-            insert(rel, heading, text, tags, emb)
-    for (c, tags), v in zip(new_items, vecs):
-        insert(c.path, c.heading, c.text, tags, v.tobytes())
-
-    con.executemany("INSERT INTO files VALUES (?,?)", list(file_hashes.items()))
-    meta = {"model": model, "reranker": reranker, "dim": dim, "chunks": nid,
-            "files": len(file_hashes), "reused_files": reused_files,
+    chunks = sum(len(rows) for rows in reused.values()) + len(new_items)
+    meta = {"model": model, "reranker": reranker, "dim": dim, "chunks": chunks,
+            "files": len(file_hashes), "reused_files": len(reused),
             "changed_files": changed_files, "schema_version": SCHEMA_VERSION,
             "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "content_sha256": digest.hexdigest()[:16], "vault_name": vault.name}
-    con.executemany("INSERT INTO meta VALUES (?,?)", [(k, json.dumps(v)) for k, v in meta.items()])
-    con.commit()
-    con.close()
-    os.replace(tmp, db_path)   # atomic: a half-built index never replaces a good one
+            "content_sha256": content_sha, "vault_name": vault.name}
+    _write_index(db_path, reused, new_items, vecs, file_hashes, meta)
     return meta
 
 
@@ -398,7 +434,7 @@ class Index:
                  offline: bool = True, embedder=None):
         if not db_path.exists():
             raise SystemExit(f"index not found: {db_path} (run build_index.py on the host)")
-        self.con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
+        self.con = sqlite3.connect(_read_only_uri(db_path), uri=True, check_same_thread=False)
         self.meta = {k: json.loads(v) for k, v in self.con.execute("SELECT key, value FROM meta")}
         rows = self.con.execute("SELECT id, path, heading, text, tags, emb FROM chunks ORDER BY id").fetchall()
         self.rows = [(r[0], r[1], r[2], r[3], r[4] or "") for r in rows]
@@ -431,39 +467,33 @@ class Index:
         except sqlite3.OperationalError:
             return []
 
-    def search(self, q: str, k: int = 3, mode: str = "hybrid", path_filter: str | None = None,
-               rerank: bool = True, tags: list[str] | None = None):
-        """Stage 1: vector + keyword candidates, fused with Reciprocal Rank Fusion.
-        Stage 2 (if a reranker is installed): cross-encoder re-scores the top RERANK_POOL.
-        path_filter keeps only notes whose path contains it; tags keeps only chunks whose
-        frontmatter tags include ALL of the requested tags."""
-        if not self.rows:
-            return []
-        pool = max(k * 4, RERANK_POOL)
+    def _fused(self, q: str, pool: int, mode: str) -> dict[int, float]:
+        """Reciprocal Rank Fusion of the vector and keyword candidate lists."""
         fused: dict[int, float] = {}
+        rankings = []
         if mode in ("hybrid", "vector"):
-            for r, i in enumerate(self._vector(q, pool)):
-                fused[int(i)] = fused.get(int(i), 0) + 1 / (60 + r)
+            rankings.append(self._vector(q, pool))
         if mode in ("hybrid", "keyword"):
-            for r, i in enumerate(self._keyword(q, pool)):
+            rankings.append(self._keyword(q, pool))
+        for ranking in rankings:
+            for r, i in enumerate(ranking):
                 fused[int(i)] = fused.get(int(i), 0) + 1 / (60 + r)
+        return fused
 
-        want = set(tags or [])
-        cands = [i for i, _ in sorted(fused.items(), key=lambda kv: -kv[1])
-                 if (not path_filter or path_filter.lower() in self.rows[i][1].lower())
-                 and (not want or want <= set(self.rows[i][4].split()))]
+    def _matches(self, i: int, path_filter: str | None, want: set[str]) -> bool:
+        if path_filter and path_filter.lower() not in self.rows[i][1].lower():
+            return False
+        return not want or want <= set(self.rows[i][4].split())
 
-        if rerank and self.reranker and cands:
-            cands = cands[:max(RERANK_POOL, k)]
-            docs = [embed_input(Chunk(self.rows[i][1], self.rows[i][2], self.rows[i][3])) for i in cands]
-            rs = self.reranker.scores(q, docs)
-            order = sorted(range(len(cands)), key=lambda j: -rs[j])
-            ranked = [(cands[j], round(rs[j], 2)) for j in order]
-        else:
-            ranked = [(i, round(fused[i] * 1000, 2)) for i in cands]
+    def _reranked(self, q: str, cands: list[int]) -> list[tuple[int, float]]:
+        docs = [embed_input(Chunk(self.rows[i][1], self.rows[i][2], self.rows[i][3])) for i in cands]
+        rs = self.reranker.scores(q, docs)
+        order = sorted(range(len(cands)), key=lambda j: -rs[j])
+        return [(cands[j], round(rs[j], 2)) for j in order]
 
-        # One hit per section: a long section is stored as several chunks, and returning two
-        # halves of the same section wastes a result slot (and tokens). Keep the best-ranked one.
+    def _one_hit_per_section(self, ranked: list[tuple[int, float]], k: int) -> list[dict]:
+        """A long section is stored as several chunks, and returning two halves of the same
+        section wastes a result slot (and tokens). Keep the best-ranked one."""
         out, seen = [], set()
         for i, s in ranked:
             key = (self.rows[i][1], self.rows[i][2])
@@ -475,6 +505,25 @@ class Index:
             if len(out) >= k:
                 break
         return out
+
+    def search(self, q: str, k: int = 3, mode: str = "hybrid", path_filter: str | None = None,
+               rerank: bool = True, tags: list[str] | None = None):
+        """Stage 1: vector + keyword candidates, fused with Reciprocal Rank Fusion.
+        Stage 2 (if a reranker is installed): cross-encoder re-scores the top RERANK_POOL.
+        path_filter keeps only notes whose path contains it; tags keeps only chunks whose
+        frontmatter tags include ALL of the requested tags."""
+        if not self.rows:
+            return []
+        fused = self._fused(q, max(k * 4, RERANK_POOL), mode)
+        want = set(tags or [])
+        cands = [i for i, _ in sorted(fused.items(), key=lambda kv: -kv[1])
+                 if self._matches(i, path_filter, want)]
+
+        if rerank and self.reranker and cands:
+            ranked = self._reranked(q, cands[:max(RERANK_POOL, k)])
+        else:
+            ranked = [(i, round(fused[i] * 1000, 2)) for i in cands]
+        return self._one_hit_per_section(ranked, k)
 
     def list_notes(self):
         return [{"path": p, "chunks": n} for p, n in

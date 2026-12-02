@@ -1,5 +1,9 @@
 # Source
 
+[![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=0x0pointer_Source&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=0x0pointer_Source)
+[![Security issues](https://sonarcloud.io/api/project_badges/measure?project=0x0pointer_Source&metric=software_quality_security_issues)](https://sonarcloud.io/summary/new_code?id=0x0pointer_Source)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=0x0pointer_Source&metric=coverage)](https://sonarcloud.io/summary/new_code?id=0x0pointer_Source)
+
 Local, offline search over a folder of Markdown notes, for Claude Code / opencode / any MCP client.
 
 Point Source at your own vault (the default is `./source/`) and it turns that folder into a small
@@ -267,8 +271,9 @@ eval/questions.json  your retrieval benchmark questions (starts as [])
 tests/               unit tests (run without the ML deps, via a fake embedder)
 pyproject.toml       packaging + console scripts + pytest config
 Makefile             common tasks (install, build, watch, query, test, eval, clean)
-requirements*.txt    runtime deps, and -dev adds pytest
-.github/workflows/   CI (runs the unit tests)
+requirements*.txt    runtime deps, and -dev adds pytest; -ci is the pinned, hashed set CI installs
+uv.lock              locked versions of every dependency (regenerate with `uv lock`)
+.github/workflows/   CI (runs the unit tests with coverage, then the SonarCloud scan)
 index/  models/      built locally, git-ignored (the index holds your notes' full text)
 ```
 

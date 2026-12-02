@@ -25,6 +25,9 @@ MAX_NOTES = 100
 ALLOWED_MODES = {"hybrid", "vector", "keyword"}
 SEGMENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 TAG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+INVALID_NOTE_ID = "invalid note id"
+BODY_TOO_LARGE = "request body too large"
+NOT_FOUND = "not found"
 
 
 class ServiceState:
@@ -86,201 +89,225 @@ class ServiceState:
         return payload
 
 
-def make_server(state: ServiceState, *, host: str = HOST, port: int = 8000) -> HTTPServer:
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "SourceHTTP/0.1"
+def _parse_k(raw_k: str | None) -> int:
+    if raw_k in (None, ""):
+        return 3
+    try:
+        k = int(raw_k)
+    except ValueError:
+        raise ValueError("k must be an integer") from None
+    return max(1, min(k, 20))
 
-        def log_message(self, format, *args):
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SourceHTTP/0.1"
+
+    def log_message(self, format, *args):
+        return
+
+    @property
+    def state(self) -> ServiceState:
+        return self.server.source_state
+
+    def _send_json(self, status: int, payload: dict):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, status: int, message: str):
+        self._send_json(status, {"error": message})
+
+    def _json_media_type(self) -> str:
+        return self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+
+    def _discard_body(self, remaining: int):
+        """Read and drop an oversized body so the client can still receive the error."""
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _read_body(self) -> bytes:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            raw = self.rfile.read(MAX_BODY_BYTES + 1)
+            if len(raw) > MAX_BODY_BYTES:
+                raise OverflowError(BODY_TOO_LARGE)
+            return raw
+        try:
+            content_length = int(raw_len)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if content_length > MAX_BODY_BYTES:
+            self._discard_body(content_length)
+            raise OverflowError(BODY_TOO_LARGE)
+        return self.rfile.read(content_length)
+
+    def _read_json(self):
+        raw = self._read_body()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("malformed JSON") from exc
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _require_ready(self) -> bool:
+        if self.state.ready:
+            return True
+        self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+        return False
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._send_json(HTTPStatus.OK, self.state.status_payload())
+            return
+        if parsed.path == "/list":
+            if not self._require_ready():
+                return
+            payload = self.state.status_payload()
+            payload["notes"] = self.state.index.list_notes()
+            self._send_json(HTTPStatus.OK, payload)
+            return
+        if parsed.path == "/search":
+            if not self._require_ready():
+                return
+            self._handle_search(parsed.query)
+            return
+        self._error(HTTPStatus.NOT_FOUND, NOT_FOUND)
+
+    def _handle_search(self, query_string: str):
+        params = parse_qs(query_string, keep_blank_values=True)
+        query = (params.get("q", [""])[0] or "").strip()
+        if not query:
+            self._error(HTTPStatus.BAD_REQUEST, "q is required")
             return
 
-        @property
-        def state(self) -> ServiceState:
-            return self.server.source_state
+        try:
+            k = _parse_k(params.get("k", [None])[0])
+        except ValueError as exc:
+            self._error(HTTPStatus.BAD_REQUEST, str(exc))
+            return
 
-        def _send_json(self, status: int, payload: dict):
-            body = json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        mode = (params.get("mode", ["hybrid"])[0] or "hybrid").strip()
+        if mode not in ALLOWED_MODES:
+            self._error(HTTPStatus.BAD_REQUEST, "mode must be hybrid, vector, or keyword")
+            return
 
-        def _error(self, status: int, message: str):
-            self._send_json(status, {"error": message})
+        path_filter = params.get("path", [None])[0]
+        tags = []
+        for raw in params.get("tags", []):
+            tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
+        tags = tags or None
 
-        def _json_media_type(self) -> str:
-            return self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        hits = self.state.index.search(query, k, mode, path_filter, rerank=True, tags=tags)
+        results = []
+        for rank, hit in enumerate(hits, 1):
+            item = {"rank": rank, **hit, "display": R.format_search_hit(hit, rank)}
+            results.append(item)
+        self._send_json(HTTPStatus.OK, {"results": results, "display": R.format_search_hits(results)})
 
-        def _read_json(self):
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is not None:
-                try:
-                    content_length = int(raw_len)
-                except ValueError:
-                    raise ValueError("invalid Content-Length")
-                if content_length > MAX_BODY_BYTES:
-                    remaining = content_length
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                    raise OverflowError("request body too large")
-                raw = self.rfile.read(content_length)
-            else:
-                raw = self.rfile.read(MAX_BODY_BYTES + 1)
-                if len(raw) > MAX_BODY_BYTES:
-                    raise OverflowError("request body too large")
-            try:
-                data = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError("malformed JSON") from exc
-            if not isinstance(data, dict):
-                raise ValueError("JSON body must be an object")
-            return data
+    def _ingest_payload(self) -> dict | None:
+        """The parsed JSON body of an /ingest request, or None after an error was sent."""
+        if self._json_media_type() != "application/json":
+            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
+            return None
+        try:
+            return self._read_json()
+        except OverflowError as exc:
+            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+        except ValueError as exc:
+            self._error(HTTPStatus.BAD_REQUEST, str(exc))
+        return None
 
-        def _require_ready(self) -> bool:
-            if self.state.ready:
-                return True
-            self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
-            return False
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/ingest":
+            self._error(HTTPStatus.NOT_FOUND, NOT_FOUND)
+            return
+        payload = self._ingest_payload()
+        if payload is None:
+            return
 
-        def do_GET(self):
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                self._send_json(HTTPStatus.OK, self.state.status_payload())
-                return
-            if parsed.path == "/list":
-                if not self._require_ready():
-                    return
-                payload = self.state.status_payload()
-                payload["notes"] = self.state.index.list_notes()
-                self._send_json(HTTPStatus.OK, payload)
-                return
-            if parsed.path == "/search":
-                if not self._require_ready():
-                    return
-                self._handle_search(parsed.query)
-                return
-            self._error(HTTPStatus.NOT_FOUND, "not found")
+        try:
+            validated = validate_notes(payload.get("notes"), self.state.vault)
+        except ValueError as exc:
+            self._error(HTTPStatus.BAD_REQUEST, str(exc))
+            return
 
-        def _handle_search(self, query_string: str):
-            params = parse_qs(query_string, keep_blank_values=True)
-            query = (params.get("q", [""])[0] or "").strip()
-            if not query:
-                self._error(HTTPStatus.BAD_REQUEST, "q is required")
-                return
+        try:
+            for note_path, note in validated:
+                note_path.parent.mkdir(parents=True, exist_ok=True)
+                note_path.write_text(render_markdown(note), encoding="utf-8")
+            meta = self.state.rebuild_and_reload()
+        except Exception:
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed")
+            return
 
-            raw_k = params.get("k", [None])[0]
-            if raw_k in (None, ""):
-                k = 3
-            else:
-                try:
-                    k = int(raw_k)
-                except ValueError:
-                    self._error(HTTPStatus.BAD_REQUEST, "k must be an integer")
-                    return
-                k = max(1, min(k, 20))
+        response = self.state.status_payload()
+        response.update({"ingested": len(validated), "meta": meta})
+        self._send_json(HTTPStatus.OK, response)
 
-            mode = (params.get("mode", ["hybrid"])[0] or "hybrid").strip()
-            if mode not in ALLOWED_MODES:
-                self._error(HTTPStatus.BAD_REQUEST, "mode must be hybrid, vector, or keyword")
-                return
 
-            path_filter = params.get("path", [None])[0]
-            tags = []
-            for raw in params.get("tags", []):
-                tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
-            tags = tags or None
-
-            hits = self.state.index.search(query, k, mode, path_filter, rerank=True, tags=tags)
-            results = []
-            for rank, hit in enumerate(hits, 1):
-                item = {"rank": rank, **hit, "display": R.format_search_hit(hit, rank)}
-                results.append(item)
-            self._send_json(HTTPStatus.OK, {"results": results, "display": R.format_search_hits(results)})
-
-        def do_POST(self):
-            parsed = urlparse(self.path)
-            if parsed.path != "/ingest":
-                self._error(HTTPStatus.NOT_FOUND, "not found")
-                return
-            if self._json_media_type() != "application/json":
-                self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
-                return
-            try:
-                payload = self._read_json()
-            except OverflowError as exc:
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-                return
-            except ValueError as exc:
-                self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-
-            notes = payload.get("notes")
-            if not isinstance(notes, list):
-                self._error(HTTPStatus.BAD_REQUEST, "notes must be a list")
-                return
-            if not notes:
-                self._error(HTTPStatus.BAD_REQUEST, "notes must not be empty")
-                return
-            if len(notes) > MAX_NOTES:
-                self._error(HTTPStatus.BAD_REQUEST, f"too many notes; max {MAX_NOTES}")
-                return
-
-            try:
-                validated = validate_notes(notes, self.state.vault)
-            except ValueError as exc:
-                self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-
-            try:
-                for note_path, note in validated:
-                    note_path.parent.mkdir(parents=True, exist_ok=True)
-                    note_path.write_text(render_markdown(note), encoding="utf-8")
-                meta = self.state.rebuild_and_reload()
-            except Exception:
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed")
-                return
-
-            response = self.state.status_payload()
-            response.update({"ingested": len(validated), "meta": meta})
-            self._send_json(HTTPStatus.OK, response)
-
+def make_server(state: ServiceState, *, host: str = HOST, port: int = 8000) -> HTTPServer:
     server = HTTPServer((host, port), Handler)
     server.source_state = state
     return server
 
 
-def validate_notes(notes: list[dict], vault: Path) -> list[tuple[Path, dict]]:
+def _note_id(note) -> str:
+    if not isinstance(note, dict):
+        raise ValueError("each note must be an object")
+    note_id = note.get("id")
+    if not isinstance(note_id, str) or not note_id:
+        raise ValueError("note id must be a non-empty string")
+    return note_id
+
+
+def _note_fields(note: dict) -> tuple[str, str, list[str]]:
+    """Validated (title, text, tags) of one note."""
+    title = note.get("title")
+    text = note.get("text")
+    tags = note.get("tags", [])
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("note title must be a non-empty string")
+    if not isinstance(text, str):
+        raise ValueError("note text must be a string")
+    if tags is None:
+        tags = []
+    if not isinstance(tags, list) or not all(isinstance(tag, str) and valid_tag(tag) for tag in tags):
+        raise ValueError("note tags must be slug strings")
+    return title.strip(), text, tags
+
+
+def validate_notes(notes, vault: Path) -> list[tuple[Path, dict]]:
+    if not isinstance(notes, list):
+        raise ValueError("notes must be a list")
+    if not notes:
+        raise ValueError("notes must not be empty")
+    if len(notes) > MAX_NOTES:
+        raise ValueError(f"too many notes; max {MAX_NOTES}")
+
     seen_ids = set()
     seen_paths = set()
     out = []
     for note in notes:
-        if not isinstance(note, dict):
-            raise ValueError("each note must be an object")
-        note_id = note.get("id")
-        title = note.get("title")
-        text = note.get("text")
-        tags = note.get("tags", [])
-        if not isinstance(note_id, str) or not note_id:
-            raise ValueError("note id must be a non-empty string")
+        note_id = _note_id(note)
         if note_id in seen_ids:
             raise ValueError("duplicate note ids")
         seen_ids.add(note_id)
-        if not isinstance(title, str) or not title.strip():
-            raise ValueError("note title must be a non-empty string")
-        if not isinstance(text, str):
-            raise ValueError("note text must be a string")
-        if tags is None:
-            tags = []
-        if not isinstance(tags, list) or not all(isinstance(tag, str) and valid_tag(tag) for tag in tags):
-            raise ValueError("note tags must be slug strings")
+        title, text, tags = _note_fields(note)
         note_path = note_path_for_id(vault, note_id)
         if note_path in seen_paths:
             raise ValueError("duplicate note targets")
         seen_paths.add(note_path)
-        out.append((note_path, {"id": note_id, "title": title.strip(), "text": text, "tags": tags}))
+        out.append((note_path, {"id": note_id, "title": title, "text": text, "tags": tags}))
     return out
 
 
@@ -289,21 +316,17 @@ def valid_tag(tag: str) -> bool:
 
 
 def note_path_for_id(vault: Path, note_id: str) -> Path:
-    if "\\" in note_id or "\x00" in note_id:
-        raise ValueError("invalid note id")
-    if note_id.startswith("/"):
-        raise ValueError("invalid note id")
+    if "\\" in note_id or "\x00" in note_id or note_id.startswith("/"):
+        raise ValueError(INVALID_NOTE_ID)
     parts = note_id.split("/")
-    if not parts:
-        raise ValueError("invalid note id")
     for part in parts:
         if part in {"", ".", ".."} or part.startswith(".") or any(ch not in SEGMENT_CHARS for ch in part):
-            raise ValueError("invalid note id")
+            raise ValueError(INVALID_NOTE_ID)
     note_path = (vault.joinpath(*parts[:-1]) / f"{parts[-1]}.md").resolve()
     try:
         note_path.relative_to(vault)
     except ValueError as exc:
-        raise ValueError("invalid note id") from exc
+        raise ValueError(INVALID_NOTE_ID) from exc
     return note_path
 
 

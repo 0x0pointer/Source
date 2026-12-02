@@ -51,6 +51,8 @@ Runs execute in a Docker image built on the machine that hosts Fabro:
 docker build -f .fabro/docker/Dockerfile -t source-fabro:latest .
 ```
 
-Rebuild it when the dependencies change.
+The image installs exact, hashed versions from `docker/requirements.txt`. To change a
+dependency, edit `docker/requirements.in`, regenerate `requirements.txt` with the
+command at the top of that file, and rebuild the image.
 
 No secrets belong in any file under `.fabro/`.
