@@ -937,7 +937,7 @@
     "kind": "running"
   },
   "status_updated_at": "2026-12-02T15:24:04.651645222Z",
-  "last_event_at": "2026-12-02T15:24:07.070366423Z",
+  "last_event_at": "2026-12-02T15:24:13.444038737Z",
   "pending_control": null,
   "checkpoints": [
     {
@@ -980,9 +980,9 @@
       "diff": {}
     },
     {
-      "seq": 0,
+      "seq": 29,
       "checkpoint": {
-        "timestamp": "2026-12-02T15:24:08.420499890Z",
+        "timestamp": "2026-12-02T15:24:13.441955479Z",
         "current_node": "check_issue",
         "completed_nodes": [
           "start",
@@ -990,30 +990,26 @@
         ],
         "node_retries": {},
         "context_values": {
-          "failure_signature": "check_issue|deterministic|script failed with exit code: <n> ## output nothing to build: no open issue labelled fabro-approved is waiting (<n> checked). to build an issue again,remove its fabro-built or fabro-failed label.",
-          "graph.goal": "Resolve the next maintainer-approved GitHub issue of 0x0pointer/Source with a reviewed spec, code, and passing tests",
-          "internal.thread_id": "start",
-          "internal.work_dir": "/workspace/Source",
-          "internal.retry_count.start": 0,
-          "graph.loop_restart_signature_limit": "10",
-          "internal.retry_count.check_issue": 0,
-          "graph.rankdir": "LR",
           "internal.run_id": "01M8VNNZWFTX6X2KZZP0KQ8E89",
-          "graph.model_stylesheet": "\n            *       { model: gpt-5.4; reasoning_effort: medium; }\n            .strong { model: gpt-5.5; reasoning_effort: high; }\n        ",
-          "internal.fidelity": "compact",
-          "graph.max_node_visits": "30",
-          "current_node": "check_issue",
-          "internal.node_visit_count": 1,
-          "failure_class": "deterministic",
           "outcome": "failed",
+          "internal.work_dir": "/workspace/Source",
+          "command.output": "blob://sha256/921fc24a244a518c32777ec9c76ece9a4e2ca2669ad60b56424da90ae59876d4",
+          "graph.max_node_visits": "30",
+          "graph.goal": "Resolve the next maintainer-approved GitHub issue of 0x0pointer/Source with a reviewed spec, code, and passing tests",
+          "graph.model_stylesheet": "\n            *       { model: gpt-5.4; reasoning_effort: medium; }\n            .strong { model: gpt-5.5; reasoning_effort: high; }\n        ",
+          "internal.retry_count.check_issue": 0,
+          "internal.fidelity": "compact",
+          "graph.loop_restart_signature_limit": "10",
+          "failure_signature": "check_issue|deterministic|script failed with exit code: <n> ## output nothing to build: no open issue labelled fabro-approved is waiting (<n> checked). to build an issue again,remove its fabro-built or fabro-failed label.",
+          "graph.rankdir": "LR",
+          "internal.node_visit_count": 1,
+          "internal.retry_count.start": 0,
+          "current_node": "check_issue",
+          "internal.thread_id": "start",
           "thread.start.current_node": "check_issue",
-          "command.output": "blob://sha256/921fc24a244a518c32777ec9c76ece9a4e2ca2669ad60b56424da90ae59876d4"
+          "failure_class": "deterministic"
         },
         "node_outcomes": {
-          "start": {
-            "status": "succeeded",
-            "usage": null
-          },
           "check_issue": {
             "status": "failed",
             "context_updates": {
@@ -1030,18 +1026,68 @@
               "tool_time_ms": 1322,
               "active_time_ms": 1322
             }
+          },
+          "start": {
+            "status": "succeeded",
+            "usage": null
           }
         },
         "next_node_id": "exit",
+        "git_commit_sha": "ff70c3c8ed1d0707c0c7d3bdb8b35e0107230870",
+        "loop_failure_signatures": {
+          "check_issue|deterministic|script failed with exit code: <n> ## output nothing to build: no open issue labelled fabro-approved is waiting (<n> checked). to build an issue again,remove its fabro-built or fabro-failed label.": 1
+        },
         "node_visits": {
           "start": 1,
           "check_issue": 1
         }
       },
-      "diff": {}
+      "diff": {
+        "summary": {
+          "files_changed": 0,
+          "additions": 0,
+          "deletions": 0
+        }
+      }
     }
   ],
-  "conclusion": null,
+  "conclusion": {
+    "timestamp": "2026-12-02T15:24:13.517940786Z",
+    "status": "succeeded",
+    "timing": {
+      "wall_time_ms": 8804,
+      "inference_time_ms": 0,
+      "tool_time_ms": 1322,
+      "active_time_ms": 1322
+    },
+    "final_git_commit_sha": "ff70c3c8ed1d0707c0c7d3bdb8b35e0107230870",
+    "stages": [
+      {
+        "stage_id": "start",
+        "stage_label": "start",
+        "timing": {
+          "wall_time_ms": 0,
+          "inference_time_ms": 0,
+          "tool_time_ms": 0,
+          "active_time_ms": 0
+        },
+        "retries": 0
+      },
+      {
+        "stage_id": "check_issue",
+        "stage_label": "check_issue",
+        "timing": {
+          "wall_time_ms": 1342,
+          "inference_time_ms": 0,
+          "tool_time_ms": 1322,
+          "active_time_ms": 1322
+        },
+        "retries": 0
+      }
+    ],
+    "total_retries": 0,
+    "diff": {}
+  },
   "sandbox": {
     "kind": "ready",
     "plan": {
@@ -1072,7 +1118,12 @@
       "first_event_seq": 21,
       "prompt": null,
       "response": null,
-      "completion": null,
+      "completion": {
+        "outcome": "failed",
+        "notes": null,
+        "failure_reason": "Script failed with exit code: 1\n\n## output\nNOTHING TO BUILD: no open issue labelled fabro-approved is waiting (0 checked).\nTo build an issue again, remove its fabro-built or fabro-failed label.\n",
+        "timestamp": "2026-12-02T15:24:08.414750736Z"
+      },
       "provider_used": null,
       "diff": null,
       "script_invocation": {
@@ -1081,11 +1132,27 @@
         "language": "python",
         "timeout_ms": 120000
       },
-      "script_timing": null,
+      "script_timing": {
+        "output": "blob://sha256/921fc24a244a518c32777ec9c76ece9a4e2ca2669ad60b56424da90ae59876d4",
+        "exit_code": 1,
+        "duration_ms": 1322,
+        "termination": "exited",
+        "output_bytes": 151,
+        "live_streaming": true
+      },
       "parallel_results": null,
       "output": null,
+      "output_bytes": 151,
+      "live_streaming": true,
+      "termination": "exited",
       "started_at": "2026-12-02T15:24:07.070262337Z",
       "handler": "command",
+      "timing": {
+        "wall_time_ms": 1342,
+        "inference_time_ms": 0,
+        "tool_time_ms": 1322,
+        "active_time_ms": 1322
+      },
       "usage": {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -1094,7 +1161,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "state": "running"
+      "state": "failed"
     },
     "start@1": {
       "first_event_seq": 17,
@@ -1114,6 +1181,40 @@
       "output": null,
       "started_at": "2026-12-02T15:24:07.069885792Z",
       "handler": "start",
+      "timing": {
+        "wall_time_ms": 0,
+        "inference_time_ms": 0,
+        "tool_time_ms": 0,
+        "active_time_ms": 0
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "state": "succeeded"
+    },
+    "exit@1": {
+      "first_event_seq": 32,
+      "prompt": null,
+      "response": null,
+      "completion": {
+        "outcome": "succeeded",
+        "notes": null,
+        "failure_reason": null,
+        "timestamp": "2026-12-02T15:24:13.444038737Z"
+      },
+      "provider_used": null,
+      "diff": null,
+      "script_invocation": null,
+      "script_timing": null,
+      "parallel_results": null,
+      "output": null,
+      "started_at": "2026-12-02T15:24:13.444012258Z",
+      "handler": "exit",
       "timing": {
         "wall_time_ms": 0,
         "inference_time_ms": 0,
