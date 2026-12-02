@@ -149,7 +149,8 @@ def test_build_and_search(tmp_path):
     meta = R.build(_vault(tmp_path), db, "fake", {".md"}, tmp_path / "models",
                    log=lambda *a: None, reranker="none", embedder=fake)
     assert meta["chunks"] >= 2
-    assert meta["changed_files"] == 2 and meta["reused_files"] == 0
+    assert meta["changed_files"] == 2
+    assert meta["reused_files"] == 0
 
     idx = R.Index(db, embedder=fake)
     # keyword search is deterministic (doesn't depend on the fake vectors being meaningful)
@@ -216,10 +217,12 @@ def test_path_and_tag_filters(tmp_path):
     idx = R.Index(db, embedder=fake)
 
     only_refs = idx.search("bug", k=5, mode="keyword", rerank=False, path_filter="refs")
-    assert only_refs and all(h["path"].startswith("refs/") for h in only_refs)
+    assert only_refs
+    assert all(h["path"].startswith("refs/") for h in only_refs)
 
     tagged = idx.search("cache locale bug", k=5, mode="keyword", rerank=False, tags=["alpha"])
-    assert tagged and all("alpha" in h["tags"].split() for h in tagged)
+    assert tagged
+    assert all("alpha" in h["tags"].split() for h in tagged)
 
     assert idx.search("cache", k=5, mode="keyword", rerank=False, tags=["nonexistent"]) == []
 
@@ -233,16 +236,19 @@ def test_incremental_reuse(tmp_path):
     R.build(v, db, "fake", {".md"}, tmp_path / "models", **kw)
     # nothing changed → everything reused, nothing re-embedded
     m2 = R.build(v, db, "fake", {".md"}, tmp_path / "models", **kw)
-    assert m2["reused_files"] == 2 and m2["changed_files"] == 0
+    assert m2["reused_files"] == 2
+    assert m2["changed_files"] == 0
 
     # edit one file → only that file is re-chunked/re-embedded
     (v / "guide.md").write_text("---\ntags: [alpha]\n---\n# Guide\n\nNew content about migrations.\n")
     m3 = R.build(v, db, "fake", {".md"}, tmp_path / "models", **kw)
-    assert m3["changed_files"] == 1 and m3["reused_files"] == 1
+    assert m3["changed_files"] == 1
+    assert m3["reused_files"] == 1
 
     # --full ignores the cache and rebuilds everything
     m4 = R.build(v, db, "fake", {".md"}, tmp_path / "models", full=True, **kw)
-    assert m4["reused_files"] == 0 and m4["changed_files"] == 2
+    assert m4["reused_files"] == 0
+    assert m4["changed_files"] == 2
 
 
 def test_incremental_reuse_after_vault_becomes_empty(tmp_path, monkeypatch):
@@ -299,4 +305,5 @@ def test_model_change_forces_full_rebuild(tmp_path):
     # a different model name must invalidate the cache (embeddings aren't comparable)
     m = R.build(v, db, "other-model", {".md"}, tmp_path / "models", log=lambda *a: None,
                 reranker="none", embedder=fake)
-    assert m["reused_files"] == 0 and m["changed_files"] == 2
+    assert m["reused_files"] == 0
+    assert m["changed_files"] == 2
