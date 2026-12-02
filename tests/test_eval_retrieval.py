@@ -22,15 +22,7 @@ def test_eval_missing_empty_and_disabled_questions_exit_zero_before_index(tmp_pa
     empty = tmp_path / "empty.json"
     empty.write_text("[]")
     disabled = tmp_path / "disabled.json"
-    disabled.write_text(json.dumps([
-        {
-            "query": "ignored",
-            "kind": "scenario",
-            "expected_path": "guide.md",
-            "expected_heading": "Guide",
-            "ok": False,
-        }
-    ]))
+    disabled.write_text(json.dumps([{"ok": False}]))
 
     for path in (tmp_path / "missing.json", zero_byte, empty, disabled):
         assert module.main(["--questions", str(path)]) == 0
