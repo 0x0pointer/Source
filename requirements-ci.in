@@ -1,0 +1,6 @@
+# Light test-only dependencies for CI (no fastembed/onnxruntime: tests use a fake embedder).
+# Regenerate the pinned file with:
+#   uv pip compile --universal --generate-hashes --python-version 3.11 requirements-ci.in -o requirements-ci.txt
+numpy
+pytest>=8
+pytest-cov>=5
