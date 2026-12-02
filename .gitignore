@@ -10,6 +10,9 @@ source/.obsidian/workspace*.json
 
 # tooling / build artifacts
 .pytest_cache/
+.coverage
+coverage.xml
+.scannerwork/
 *.egg-info/
 build/
 dist/
