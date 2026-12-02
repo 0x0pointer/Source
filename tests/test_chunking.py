@@ -160,6 +160,42 @@ def test_build_and_search(tmp_path):
     assert isinstance(idx.search("locale", k=3, mode="hybrid", rerank=False), list)
 
 
+def test_build_empty_vault_writes_empty_index_without_embedder(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    db = tmp_path / "idx.sqlite"
+    touched = []
+
+    class ForbiddenEmbedder:
+        def __init__(self, *args, **kwargs):
+            touched.append("embedder")
+            raise AssertionError("Embedder should not load for an empty vault")
+
+    class ForbiddenReranker:
+        def __init__(self, *args, **kwargs):
+            touched.append("reranker")
+            raise AssertionError("Reranker should not load for an empty vault")
+
+    monkeypatch.setattr(R, "Embedder", ForbiddenEmbedder)
+    monkeypatch.setattr(R, "Reranker", ForbiddenReranker)
+
+    meta = R.build(vault, db, "fake", {".md"}, tmp_path / "models", log=lambda *a: None)
+
+    assert meta["files"] == 0
+    assert meta["chunks"] == 0
+    assert touched == []
+
+    idx = R.Index(db)
+    assert idx.meta["files"] == 0
+    assert idx.meta["chunks"] == 0
+    assert idx.list_notes() == []
+    assert idx.search("anything", mode="keyword") == []
+    assert idx.search("anything", mode="vector") == []
+    assert idx.search("anything", mode="hybrid") == []
+    assert touched == []
+    idx.close()
+
+
 def test_path_and_tag_filters(tmp_path):
     fake = FakeEmbedder()
     db = tmp_path / "idx.sqlite"
@@ -195,6 +231,51 @@ def test_incremental_reuse(tmp_path):
     # --full ignores the cache and rebuilds everything
     m4 = R.build(v, db, "fake", {".md"}, tmp_path / "models", full=True, **kw)
     assert m4["reused_files"] == 0 and m4["changed_files"] == 2
+
+
+def test_incremental_reuse_after_vault_becomes_empty(tmp_path, monkeypatch):
+    fake = FakeEmbedder()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "guide.md"
+    note.write_text("# Guide\n\nOriginal note content about migrations.\n")
+    db = tmp_path / "idx.sqlite"
+
+    first = R.build(vault, db, "fake", {".md"}, tmp_path / "models",
+                    log=lambda *a: None, reranker="none", embedder=fake)
+    assert first["files"] == 1
+    assert first["chunks"] == 1
+
+    note.unlink()
+    touched = []
+
+    class ForbiddenEmbedder:
+        def __init__(self, *args, **kwargs):
+            touched.append("embedder")
+            raise AssertionError("Embedder should not load when rebuilding an empty vault")
+
+    class ForbiddenReranker:
+        def __init__(self, *args, **kwargs):
+            touched.append("reranker")
+            raise AssertionError("Reranker should not load when rebuilding an empty vault")
+
+    monkeypatch.setattr(R, "Embedder", ForbiddenEmbedder)
+    monkeypatch.setattr(R, "Reranker", ForbiddenReranker)
+
+    rebuilt = R.build(vault, db, "fake", {".md"}, tmp_path / "models",
+                      log=lambda *a: None, reranker="none")
+
+    assert rebuilt["files"] == 0
+    assert rebuilt["chunks"] == 0
+    assert rebuilt["reused_files"] == 0
+    assert rebuilt["changed_files"] == 0
+    assert touched == []
+
+    idx = R.Index(db)
+    assert idx.list_notes() == []
+    assert idx.search("migrations", mode="keyword") == []
+    assert idx.search("migrations", mode="hybrid") == []
+    idx.close()
 
 
 def test_model_change_forces_full_rebuild(tmp_path):

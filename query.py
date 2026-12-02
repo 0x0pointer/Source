@@ -33,6 +33,9 @@ def main(argv=None):
         ap.error("give a query or --list")
 
     hits = idx.search(" ".join(a.query), a.k, a.mode, a.path, rerank=not a.no_rerank, tags=a.tag)
+    if not hits:
+        print("no matches")
+        return
     for i, h in enumerate(hits, 1):
         tag_note = f"   #{' #'.join(h['tags'].split())}" if h["tags"] else ""
         print(f"\n━━ {i}. {h['path']}  ›  {h['heading'] or '(top)'}   [{h['score']}]{tag_note}")

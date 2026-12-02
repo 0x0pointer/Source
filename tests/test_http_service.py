@@ -1,4 +1,5 @@
 import hashlib
+import importlib
 import json
 import threading
 import urllib.error
@@ -135,6 +136,37 @@ def test_health_and_list_return_instance_and_index_state(tmp_path, serve_http_mo
         assert listing["instance"] == "eng-a"
         assert listing["notes"] == [{"path": "guide.md", "chunks": 1}]
         assert listing["meta"]["chunks"] == 1
+
+
+def test_empty_index_list_and_search_return_empty_results(tmp_path, serve_http_module):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    db = tmp_path / "idx.sqlite"
+    R.build(vault, db, "fake", {".md"}, tmp_path / "models", log=lambda *args: None)
+
+    state = build_service_state(serve_http_module, vault, db)
+    with running_server(serve_http_module, state) as base_url:
+        _, listing = request_json(f"{base_url}/list")
+        assert listing["ready"] is True
+        assert listing["notes"] == []
+        assert listing["meta"]["files"] == 0
+        assert listing["meta"]["chunks"] == 0
+
+        _, search = request_json(f"{base_url}/search?q=anything")
+        assert search == {"results": [], "display": "no matches"}
+
+    mcp_server = importlib.import_module("mcp_server")
+    idx = R.Index(db)
+    try:
+        mcp_server._idx = idx
+        assert mcp_server.search_notes("anything") == "no matches"
+        listing_text = mcp_server.list_notes()
+        assert listing_text.startswith("index built ")
+        assert "· 0 files · 0 chunks ·" in listing_text
+        assert [line for line in listing_text.splitlines() if line] == [listing_text.strip()]
+    finally:
+        mcp_server._idx = None
+        idx.close()
 
 
 def test_search_endpoint_formats_filters_and_validates_params(tmp_path, serve_http_module):
