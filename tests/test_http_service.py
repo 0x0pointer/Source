@@ -1,6 +1,8 @@
+import builtins
 import hashlib
 import importlib
 import json
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -115,6 +117,20 @@ def seed_index(vault: Path, db: Path, *, fake=None):
                    log=lambda *args: None, reranker="none", embedder=fake)
 
 
+def import_mcp_server_without_mcp(monkeypatch):
+    real_import = builtins.__import__
+
+    def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "mcp" or name.startswith("mcp."):
+            raise ModuleNotFoundError("No module named 'mcp'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    for name in ("mcp_server", "mcp", "mcp.server", "mcp.server.fastmcp"):
+        sys.modules.pop(name, None)
+    return importlib.import_module("mcp_server")
+
+
 def test_health_and_list_return_instance_and_index_state(tmp_path, serve_http_module):
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -138,7 +154,7 @@ def test_health_and_list_return_instance_and_index_state(tmp_path, serve_http_mo
         assert listing["meta"]["chunks"] == 1
 
 
-def test_empty_index_list_and_search_return_empty_results(tmp_path, serve_http_module):
+def test_empty_index_list_and_search_return_empty_results(tmp_path, serve_http_module, monkeypatch):
     vault = tmp_path / "vault"
     vault.mkdir()
     db = tmp_path / "idx.sqlite"
@@ -155,7 +171,7 @@ def test_empty_index_list_and_search_return_empty_results(tmp_path, serve_http_m
         _, search = request_json(f"{base_url}/search?q=anything")
         assert search == {"results": [], "display": "no matches"}
 
-    mcp_server = importlib.import_module("mcp_server")
+    mcp_server = import_mcp_server_without_mcp(monkeypatch)
     idx = R.Index(db)
     try:
         mcp_server._idx = idx

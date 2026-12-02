@@ -14,7 +14,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import source_rag as R  # noqa: E402
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+try:
+    from mcp.server.fastmcp import FastMCP  # noqa: E402
+except ModuleNotFoundError as exc:
+    if exc.name and exc.name not in {"mcp", "mcp.server", "mcp.server.fastmcp"}:
+        raise
+
+    class FastMCP:
+        def __init__(self, name: str):
+            self.name = name
+
+        def tool(self):
+            def decorator(func):
+                return func
+
+            return decorator
+
+        def run(self):
+            raise SystemExit("mcp is required to run mcp_server.py; install the project dependencies first")
 
 mcp = FastMCP(R.MCP_NAME)
 _idx = None
