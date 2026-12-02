@@ -2,8 +2,8 @@
 """Search the index from a terminal.
 
     python query.py "how do I roll back a failed migration"
-    python query.py -k 8 --mode keyword "ERR_CONN_4021"
-    python query.py --tag reference "entry shape"
+    python query.py -k 8 --mode keyword "exact token here"
+    python query.py --tag reference "your question here"
     python query.py --list
 """
 import argparse

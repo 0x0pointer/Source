@@ -12,8 +12,8 @@ Index = a single SQLite file:
   chunks_fts  FTS5 keyword index (exact terms: identifiers, error codes, flags)
 
 Search = vector cosine + FTS5 BM25, fused with Reciprocal Rank Fusion. Semantic
-search finds "how do I roll back a failed migration"; keyword search finds an exact
-token like "ERR_CONN_4021". You want both.
+search finds "how do I roll back a failed migration"; keyword search finds exact
+identifiers or error codes. You want both.
 """
 from __future__ import annotations
 
@@ -308,6 +308,8 @@ def build(vault: Path, db_path: Path, model: str, exts: set[str], cache_dir: Pat
     embeddings; only new/changed files are re-embedded. `full=True` forces a rebuild.
     `embedder` may be injected (tests) to avoid loading the real model."""
     vault = vault.expanduser().resolve()
+    if not vault.is_dir():
+        raise SystemExit(f"vault is not a directory: {vault}")
     files = list(iter_files(vault, exts))
 
     old = None if full else _load_reusable(db_path, model, reranker)

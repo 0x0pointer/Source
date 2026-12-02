@@ -20,3 +20,12 @@ def test_default_vault_and_eval_ship_empty():
         "examples/make_sample_pdf.py",
     ]:
         assert not (root / rel).exists()
+
+
+def test_user_facing_examples_do_not_reference_removed_sample_notes():
+    root = Path(__file__).resolve().parents[1]
+
+    for rel in ["README.md", "query.py"]:
+        text = (root / rel).read_text()
+        assert "ERR_CONN_4021" not in text
+        assert "entry shape" not in text

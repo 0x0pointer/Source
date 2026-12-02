@@ -33,8 +33,8 @@ question ─▶ search_notes()
 ```
 
 Hybrid search matters because the two halves catch different things: meaning search finds *"roll back
-a failed migration"* when the note says *"revert a broken deploy"*; keyword search finds an exact
-token like `ERR_CONN_4021`. You want both, then a reranker to order what's left.
+a failed migration"* when the note says *"revert a broken deploy"*; keyword search finds exact
+identifiers and error codes. You want both, then a reranker to order what's left.
 
 ## Install
 

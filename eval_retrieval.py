@@ -40,7 +40,22 @@ def load_questions(path: Path) -> tuple[list[dict], str | None, int]:
     if not isinstance(raw, list):
         return [], "questions file must contain a JSON list", 1
 
-    questions = [q for q in raw if q.get("ok", True)]
+    questions = []
+    required = ("query", "kind", "expected_path", "expected_heading")
+    for i, q in enumerate(raw, 1):
+        if not isinstance(q, dict):
+            return [], f"question {i} must be a JSON object", 1
+        for field in required:
+            if not isinstance(q.get(field), str) or not q[field].strip():
+                return [], f"question {i} field {field!r} must be a non-empty string", 1
+        if "ok" in q and not isinstance(q["ok"], bool):
+            return [], f"question {i} field 'ok' must be a boolean", 1
+        if "also_acceptable" in q:
+            alts = q["also_acceptable"]
+            if not isinstance(alts, list) or not all(isinstance(alt, str) for alt in alts):
+                return [], f"question {i} field 'also_acceptable' must be a list of strings", 1
+        if q.get("ok", True):
+            questions.append(q)
     if not questions:
         return [], f"no evaluation questions: {path}", 0
     return questions, None, 0

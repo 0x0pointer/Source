@@ -8,6 +8,7 @@ import importlib
 import hashlib
 
 import numpy as np
+import pytest
 
 import source_rag as R
 
@@ -194,6 +195,17 @@ def test_build_empty_vault_writes_empty_index_without_embedder(tmp_path, monkeyp
     assert idx.search("anything", mode="hybrid") == []
     assert touched == []
     idx.close()
+
+
+def test_build_missing_vault_path_fails_without_writing_index(tmp_path):
+    missing = tmp_path / "missing-vault"
+    db = tmp_path / "idx.sqlite"
+
+    with pytest.raises(SystemExit) as exc:
+        R.build(missing, db, "fake", {".md"}, tmp_path / "models", log=lambda *a: None)
+
+    assert "vault is not a directory" in str(exc.value)
+    assert not db.exists()
 
 
 def test_path_and_tag_filters(tmp_path):

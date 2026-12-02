@@ -58,3 +58,31 @@ def test_eval_malformed_questions_exit_nonzero_before_index(tmp_path, monkeypatc
     assert module.main(["--questions", str(not_list)]) == 1
     captured = capsys.readouterr()
     assert "json list" in (captured.out + captured.err).lower()
+
+
+def test_eval_invalid_question_entries_exit_nonzero_before_index(tmp_path, monkeypatch, capsys):
+    module = import_eval_retrieval(monkeypatch)
+
+    def forbidden_index(*args, **kwargs):
+        raise AssertionError("Index should not load for invalid evaluation questions")
+
+    monkeypatch.setattr(module.R, "Index", forbidden_index)
+
+    non_object = tmp_path / "non-object.json"
+    non_object.write_text(json.dumps([1]))
+    missing_field = tmp_path / "missing-field.json"
+    missing_field.write_text(json.dumps([{
+        "query": "question",
+        "kind": "scenario",
+        "expected_path": "guide.md",
+    }]))
+
+    assert module.main(["--questions", str(non_object)]) == 1
+    captured = capsys.readouterr()
+    assert "question 1" in (captured.out + captured.err).lower()
+    assert "json object" in (captured.out + captured.err).lower()
+
+    assert module.main(["--questions", str(missing_field)]) == 1
+    captured = capsys.readouterr()
+    assert "question 1" in (captured.out + captured.err).lower()
+    assert "expected_heading" in (captured.out + captured.err)
