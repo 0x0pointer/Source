@@ -24,7 +24,7 @@ jobs:
       # The chunking/indexing/search logic is tested with a fake embedder, so the heavy
       # ML dependencies (fastembed/onnxruntime) and the model download aren't needed here.
       # requirements-ci.txt pins exact versions with hashes; wheels only, so no setup scripts run.
-      - run: pip install --only-binary :all: --require-hashes -r requirements-ci.txt
+      - run: "pip install --only-binary :all: --require-hashes -r requirements-ci.txt"
       - run: pytest -q --cov=. --cov-report=xml --cov-report=term-missing
 
       # One scan per run is enough, so only the 3.11 leg uploads to SonarCloud.
