@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -12,10 +16,35 @@ jobs:
         python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # SonarCloud needs full history
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       # The chunking/indexing/search logic is tested with a fake embedder, so the heavy
       # ML dependencies (fastembed/onnxruntime) and the model download aren't needed here.
-      - run: pip install numpy pytest
-      - run: pytest -q
+      - run: pip install numpy pytest pytest-cov
+      - run: pytest -q --cov=. --cov-report=xml --cov-report=term-missing
+
+      # One scan per run is enough, so only the 3.11 leg uploads to SonarCloud.
+      # The token is absent on pull requests from forks (and until the SONAR_TOKEN
+      # repository secret is added), so the scan is skipped with a warning instead
+      # of failing the build.
+      - name: Check for SonarCloud token
+        id: sonar
+        if: matrix.python-version == '3.11'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::SONAR_TOKEN is not available - skipping the SonarCloud scan."
+          fi
+
+      - name: SonarCloud Scan
+        if: steps.sonar.outputs.enabled == 'true'
+        uses: SonarSource/sonarcloud-github-action@ba3875ecf642b2129de2b589510c81a8b53dbf4e # master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
