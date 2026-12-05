@@ -518,7 +518,7 @@
     "kind": "running"
   },
   "status_updated_at": "2026-12-05T21:36:03.148569963Z",
-  "last_event_at": "2026-12-05T21:36:04.980598374Z",
+  "last_event_at": "2026-12-05T21:36:10.223526837Z",
   "pending_control": null,
   "checkpoints": [
     {
@@ -560,9 +560,9 @@
       "diff": {}
     },
     {
-      "seq": 0,
+      "seq": 28,
       "checkpoint": {
-        "timestamp": "2026-12-05T21:36:06.429576744Z",
+        "timestamp": "2026-12-05T21:36:10.223325509Z",
         "current_node": "pick_pr",
         "completed_nodes": [
           "start",
@@ -570,23 +570,23 @@
         ],
         "node_retries": {},
         "context_values": {
-          "internal.node_visit_count": 1,
-          "outcome": "failed",
-          "internal.run_id": "01M94259J43X7CB45P9G62GQPZ",
           "current_node": "pick_pr",
-          "graph.model_stylesheet": "\n            *       { model: gpt-5.4; reasoning_effort: medium; }\n            .strong { model: gpt-5.5; reasoning_effort: high; }\n        ",
           "graph.rankdir": "LR",
           "internal.fidelity": "compact",
-          "internal.thread_id": "start",
-          "internal.retry_count.start": 0,
           "command.output": "blob://sha256/fbafe65f8d570ced53e135237fc4f0ffd95d9194eee08e5a62dca691766795ef",
-          "graph.max_node_visits": "12",
+          "graph.model_stylesheet": "\n            *       { model: gpt-5.4; reasoning_effort: medium; }\n            .strong { model: gpt-5.5; reasoning_effort: high; }\n        ",
           "failure_signature": "pick_pr|deterministic|script failed with exit code: <n> ## output skipped pull request <n> - its branch fabro-no-meta-branch is not a fabro run branch nothing to fix: no pull request with failed checks is waiting (<n> looked at).",
-          "thread.start.current_node": "pick_pr",
+          "internal.run_id": "01M94259J43X7CB45P9G62GQPZ",
           "failure_class": "deterministic",
-          "internal.work_dir": "/workspace/Source",
           "internal.retry_count.pick_pr": 0,
-          "graph.goal": "Fix the failed CI checks on a Fabro pull request of 0x0pointer/Source and push the fix to the same branch"
+          "internal.work_dir": "/workspace/Source",
+          "internal.thread_id": "start",
+          "outcome": "failed",
+          "internal.retry_count.start": 0,
+          "thread.start.current_node": "pick_pr",
+          "graph.goal": "Fix the failed CI checks on a Fabro pull request of 0x0pointer/Source and push the fix to the same branch",
+          "graph.max_node_visits": "12",
+          "internal.node_visit_count": 1
         },
         "node_outcomes": {
           "pick_pr": {
@@ -612,15 +612,61 @@
           }
         },
         "next_node_id": "exit",
+        "git_commit_sha": "f1b00f34a14fe263b10a23ef5822f9296e1cfc6c",
+        "loop_failure_signatures": {
+          "pick_pr|deterministic|script failed with exit code: <n> ## output skipped pull request <n> - its branch fabro-no-meta-branch is not a fabro run branch nothing to fix: no pull request with failed checks is waiting (<n> looked at).": 1
+        },
         "node_visits": {
           "pick_pr": 1,
           "start": 1
         }
       },
-      "diff": {}
+      "diff": {
+        "summary": {
+          "files_changed": 0,
+          "additions": 0,
+          "deletions": 0
+        }
+      }
     }
   ],
-  "conclusion": null,
+  "conclusion": {
+    "timestamp": "2026-12-05T21:36:10.315651451Z",
+    "status": "succeeded",
+    "timing": {
+      "wall_time_ms": 7079,
+      "inference_time_ms": 0,
+      "tool_time_ms": 1422,
+      "active_time_ms": 1422
+    },
+    "final_git_commit_sha": "f1b00f34a14fe263b10a23ef5822f9296e1cfc6c",
+    "stages": [
+      {
+        "stage_id": "start",
+        "stage_label": "start",
+        "timing": {
+          "wall_time_ms": 0,
+          "inference_time_ms": 0,
+          "tool_time_ms": 0,
+          "active_time_ms": 0
+        },
+        "retries": 0
+      },
+      {
+        "stage_id": "pick_pr",
+        "stage_label": "pick_pr",
+        "timing": {
+          "wall_time_ms": 1444,
+          "inference_time_ms": 0,
+          "tool_time_ms": 1422,
+          "active_time_ms": 1422
+        },
+        "retries": 0
+      }
+    ],
+    "total_retries": 0,
+    "diff": {}
+  },
   "sandbox": {
     "kind": "ready",
     "plan": {
@@ -651,7 +697,12 @@
       "first_event_seq": 21,
       "prompt": null,
       "response": null,
-      "completion": null,
+      "completion": {
+        "outcome": "failed",
+        "notes": null,
+        "failure_reason": "Script failed with exit code: 1\n\n## output\nskipped pull request 10 - its branch fabro-no-meta-branch is not a fabro run branch\nNOTHING TO FIX: no pull request with failed checks is waiting (1 looked at).\n",
+        "timestamp": "2026-12-05T21:36:06.427001889Z"
+      },
       "provider_used": null,
       "diff": null,
       "script_invocation": {
@@ -660,11 +711,27 @@
         "language": "python",
         "timeout_ms": 300000
       },
-      "script_timing": null,
+      "script_timing": {
+        "output": "blob://sha256/fbafe65f8d570ced53e135237fc4f0ffd95d9194eee08e5a62dca691766795ef",
+        "exit_code": 1,
+        "duration_ms": 1422,
+        "termination": "exited",
+        "output_bytes": 161,
+        "live_streaming": true
+      },
       "parallel_results": null,
       "output": null,
+      "output_bytes": 161,
+      "live_streaming": true,
+      "termination": "exited",
       "started_at": "2026-12-05T21:36:04.980421892Z",
       "handler": "command",
+      "timing": {
+        "wall_time_ms": 1444,
+        "inference_time_ms": 0,
+        "tool_time_ms": 1422,
+        "active_time_ms": 1422
+      },
       "usage": {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -673,7 +740,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "state": "running"
+      "state": "failed"
     },
     "start@1": {
       "first_event_seq": 17,
@@ -693,6 +760,40 @@
       "output": null,
       "started_at": "2026-12-05T21:36:04.980070945Z",
       "handler": "start",
+      "timing": {
+        "wall_time_ms": 0,
+        "inference_time_ms": 0,
+        "tool_time_ms": 0,
+        "active_time_ms": 0
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "state": "succeeded"
+    },
+    "exit@1": {
+      "first_event_seq": 31,
+      "prompt": null,
+      "response": null,
+      "completion": {
+        "outcome": "succeeded",
+        "notes": null,
+        "failure_reason": null,
+        "timestamp": "2026-12-05T21:36:10.223526837Z"
+      },
+      "provider_used": null,
+      "diff": null,
+      "script_invocation": null,
+      "script_timing": null,
+      "parallel_results": null,
+      "output": null,
+      "started_at": "2026-12-05T21:36:10.223494430Z",
+      "handler": "exit",
       "timing": {
         "wall_time_ms": 0,
         "inference_time_ms": 0,
