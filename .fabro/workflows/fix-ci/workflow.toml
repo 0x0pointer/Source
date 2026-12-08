@@ -66,6 +66,13 @@ docker = "source-fabro:latest"
 cpu = 1
 memory = "1000MB"
 
+# Fabro pushes a `fabro/meta/<run id>` branch with its checkpoint metadata for
+# every run and never deletes it; the schedule starts hundreds of runs a day.
+# The metadata stays in the server's own storage, which is what `fabro resume`
+# reads, so it is not pushed to GitHub.
+[run.meta_branch]
+push = false
+
 [run.pull_request]
 enabled = false
 
