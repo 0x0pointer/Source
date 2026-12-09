@@ -1,6 +1,6 @@
 _version = 1
 
-# Issue -> spec -> human approval -> code -> checks -> code review ->
+# Issue -> spec -> code -> checks -> code review ->
 # security review where needed -> draft PR.
 #
 # Started by its Fabro automation (schedule or the Run button in the web UI) or:
