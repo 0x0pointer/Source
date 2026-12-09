@@ -23,10 +23,11 @@ dev = ["pytest>=8", "pytest-cov>=5"]
 source-build = "build_index:main"
 source-http = "serve_http:main"
 source-query = "query:main"
+source-assets = "assets:main"
 
 [tool.setuptools]
 py-modules = ["source_rag", "build_index", "query", "mcp_server", "serve_http", "eval_retrieval",
-              "asset_model"]
+              "assets", "asset_model", "proposals"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
