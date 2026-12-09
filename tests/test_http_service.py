@@ -89,7 +89,8 @@ def request_json(url, *, method="GET", payload=None, expect_status=200):
             assert resp.status == expect_status
             return resp.status, json.loads(body.decode())
     except urllib.error.HTTPError as exc:
-        body = exc.read()
+        with exc:
+            body = exc.read()
         assert exc.code == expect_status, body.decode()
         return exc.code, json.loads(body.decode())
 

@@ -99,7 +99,9 @@ Source can also expose one `{vault, db}` pair over a tiny stdlib-only HTTP serve
 bind a different Source instance per engagement or environment.
 
 > **Local trust boundary only:** `serve_http.py` binds to `127.0.0.1` on purpose. Do not expose it on a
-> network interface; it has no authentication and `/ingest` can write notes into the selected vault.
+> network interface; it has no authentication, `/ingest` can write notes into the selected vault, and
+> `/reindex` triggers a rebuild. `/reindex` answers 403 to requests a browser marks as coming from a
+> web page (`Origin`, or a cross-site `Sec-Fetch-Site`); that keeps stray pages out, it is not authentication.
 
 Run one instance directly:
 
@@ -127,11 +129,45 @@ Or use the helper that sets `INSTANCE`, `SOURCE_VAULT`, and `SOURCE_DB` for you:
 agent-smith can then map `acme-prod -> http://127.0.0.1:7801` and
 `acme-stage -> http://127.0.0.1:7802` in its own `sources.yaml`.
 
+Add `--watch` to let the instance index files that show up in its vault by themselves:
+
+```bash
+.venv/bin/python serve_http.py \
+  --vault ~/engagements/acme/source \
+  --db ~/engagements/acme/index/source.sqlite \
+  --port 7801 --watch            # --interval SECONDS, default 2, at least 0.1
+```
+
+The vault folder is watched as a whole: every sub-folder the indexer reads, no special folder, file
+name or format. When a `.md`/`.txt` file is added, edited or deleted, the running service does the
+same incremental rebuild + in-place reload as `/reindex`, once the files have been unchanged for one
+interval (so a file that is still being written is not indexed half-way). At startup it also brings
+the index up to date, building it if the db does not exist yet. The check runs inside the server's
+own loop, between requests, so it never overlaps an `/ingest` or `/reindex` rebuild; like those, it
+makes requests wait while a rebuild runs. For the same reason a check waits for the request in
+progress: a client that connects and sends nothing holds the server, and the watcher, for 2 seconds,
+and one that stalls in the middle of a request body for up to 10. A failed rebuild (for example a
+dangling symlink or an unreadable file) is logged in one line on stderr, leaves the
+previous index in place, and is tried again when the vault changes: a file is added, edited or
+deleted, the symlink is removed or its target appears, or the permissions are fixed. One unreadable
+file fails the whole rebuild, so nothing new is indexed until it is fixed.
+
+> **One writer per db:** do not run `build_index.py --watch` (or any other build) against the same
+> `--db` while an instance runs with `--watch`. Two processes rewriting one index file race each
+> other. `run_instance.sh` takes only `--vault`, `--db` and `--port`; call `serve_http.py` directly
+> to use `--watch`.
+
 Endpoint shapes:
 
 ```http
 GET /health
-=> {"ready":true,"instance":"acme-prod","vault":"/...","db":"/...","meta":{...}}
+=> {"ready":true,"instance":"acme-prod","vault":"/...","db":"/...","watch":false,"meta":{...},
+    "assets":{"count":12,"scan_requested":2,"invalid":1},
+    "scheduler":{"enabled":false,"configured":false,"active":false,...}}
+   "assets" gains "error":"..." while the asset assessment is failing; the counts are then old
+   "scheduler": scan proposals to agent-smith (off by default); see docs/assets.md, section 8
+   with --watch: "watch":true, plus "watch_rebuilt_at":"2026-01-01 12:00:00" once the watcher has
+   rebuilt, and "watch_failed_at" / "watch_error" while its latest rebuild attempt is a failed one
 
 GET /list
 => {"ready":true,"instance":"acme-prod","vault":"/...","db":"/...","meta":{...},
@@ -143,10 +179,86 @@ GET /search?q=ssrf&k=3&mode=keyword&path=findings&tags=finding,critical
                 "display":"### [1] findings/host-1.md › Host 1  (score 7.5)\nSSRF on the admin endpoint."}],
     "display":"### [1] findings/host-1.md › Host 1  (score 7.5)\nSSRF on the admin endpoint."}
 
+POST /ingest          (Content-Type: application/json or application/sarif+json)
+{"version":"2.1.0",
+ "runs":[{"tool":{"driver":{"name":"agent-smith","version":"1.0"}},
+          "results":[{"ruleId":"ssrf","level":"error",
+                      "message":{"text":"SSRF on the admin endpoint."},
+                      "locations":[{"physicalLocation":{"artifactLocation":{"uri":"https://acme.test/admin"}}}],
+                      "properties":{"noteId":"findings/host-1","title":"Host 1","tags":["finding"]}}]}]}
+=> {"ready":true,...,"ingested":1,"format":"sarif","meta":{...}}
+   writes `vault/findings/host-1.md`, incrementally rebuilds the index, and reloads it in-place
+
 POST /ingest
-{"notes":[{"id":"findings/host-1","title":"Host 1","tags":["finding"],"text":"SSRF on the admin endpoint."}]}
-=> writes `vault/findings/host-1.md`, incrementally rebuilds the index, and reloads it in-place
+{"notes":[{"id":"digests/week-1","title":"Week 1","tags":["digest"],"text":"Any Markdown you like."}]}
+=> {"ready":true,...,"ingested":1,"format":"notes","meta":{...}}
+
+POST /ingest          a note may also report one change to a repository (see Asset assessment)
+{"notes":[{"id":"changes/payments-api/pr-412","title":"PR 412","text":"Rework of the login flow.",
+           "repo":"acme/payments-api","change":"sensitive","lines":180,"date":"2026-12-07"}]}
+=> {"ready":true,...,"ingested":1,"format":"notes","meta":{...}}
+   writes the note with `repo`, `change`, `lines` and `date` in its frontmatter
+
+POST /reindex         (no body)
+=> {"ready":true,...,"meta":{...}}
+   indexes whatever is in the vault folder right now, without writing anything
+
+GET /assets           (works without an index; details in docs/assets.md)
+=> {"instance":"acme-prod","generated_at":"2026-12-08T12:00:00+01:00","constants":{...},
+    "assets":[{"asset":"payments-api","name":"Payments API","repos":["acme/payments-api"],
+               "valid":true,"errors":[],"warnings":[],
+               "tier":1,"tier_name":"Tier 1 Expert-led","score":71,"inherent":79,
+               "clock":"live","confidence":0.36,"deterioration":64,
+               "status":{"state":"due","label":"Test now",
+                         "reasons":["Evidence confidence is 36%, below the 50% this tier needs."],
+                         "threshold":0.5,"days_left":0,"half_life_days":null,
+                         "status_since":"2026-12-08T12:00:00+01:00"},
+               "change_load":{"untested":20.96,"last_7_days":0.97,"last_30_days":20.96,"events":14},
+               "spike":false,"scan_requested":true,
+               "request_reasons":["Evidence confidence is 36%, below the 50% this tier needs."],
+               "live_inputs":{"days":{...},"lastchange":{...},"history":{...}},
+               "flags":[...],"drivers":[...],
+               "proposal":{"state":"no_target","detail":"the asset file declares no target",...}}],
+    "warnings":[]}
+   every asset in `vault/assets/`, assessed at this moment; scan requests first
+
+GET /assets/payments-api
+=> the same entry, plus "plan", "obligations", "objectives", "scope", "triggers", "floors",
+   "answers" (the effective ones), "components", "change_events" and the declared "target" and
+   "depth"; 404 for an unknown asset
 ```
+
+`/ingest` takes two body shapes:
+
+- **SARIF 2.1.0** (a body with `"runs"`) for findings. Every `result` becomes one Markdown note:
+  tool, rule, level, `properties.severity` / `properties.cve`, and locations as a bullet list, then
+  the message (`message.markdown` if present, else `message.text`), then a `## Snippet` section for
+  region snippets and a `## Rule` section with the rule's help text. `properties.noteId` picks the
+  note path; without it the note lands at `sarif/<tool>/<rule>-<hash>`, where the hash comes from the
+  result's `guid`, else its fingerprints, else rule + message + first location, so re-posting the same
+  result updates the same note. Note ids cannot use a folder the indexer skips (`env`, `venv`,
+  `node_modules`, ...) or a path segment over 200 characters; those get a 400. `properties.title` and `properties.tags` set the title and tags
+  (default title: the rule's short description or the first message line; default tags: tool name
+  and level); the tag `sarif` is always added. Unknown fields are ignored. Requirements:
+  `"version":"2.1.0"`, a `tool.driver.name` per run, a non-empty `message` per result, and 1 to 100
+  results per request.
+- **`{"notes":[...]}`** for free-form Markdown that is not a finding (digests, brain notes, ...).
+  `text` is written as-is. A note may carry `repo`, and with it `change` (`sensitive`, `config`,
+  `code` or `docs`), `lines` and `date` to report one change to that repository, or `asset` to link
+  it to an asset; these become the note's frontmatter. They are checked strictly (a bad value is a
+  `400`), and a note without them is written exactly as before.
+
+A SARIF result also gets `repo` (from `properties.repo`, else from the run's
+`versionControlProvenance[0].repositoryUri`) and `asset` (from `properties.asset`) in its
+frontmatter. Note ids under `assets/` are refused: that folder holds the asset definitions.
+
+Both are all-or-nothing: if anything in the request is invalid, the answer is `400` and no file is
+written.
+
+Notes do not have to come in through `/ingest`. The vault has no required format: drop any `.md` or
+`.txt` file into the vault folder (no frontmatter, headings, or naming scheme needed) and it gets
+indexed by `build_index.py`, by `POST /reindex` on a running instance, or with no call at all when
+the instance runs with `--watch`.
 
 ## Usage
 
@@ -185,7 +297,13 @@ The MCP server loads the index on first use. Restart the agent session (or `/mcp
 Claude Code) to pick up a rebuilt index.
 
 `serve_http.py` reloads its index after every successful `/ingest`, so new notes become searchable
-without restarting the process.
+without restarting the process. For files you add, edit or delete in the vault folder yourself,
+either start it with `--watch` (it then watches the whole vault folder and does the rebuild + reload
+by itself, a couple of seconds after the last change), or call `POST /reindex`
+(e.g. `curl -X POST http://127.0.0.1:7801/reindex`) when you want it.
+
+Pick one writer per index: `build_index.py --watch` is for the MCP/terminal setup, `serve_http.py
+--watch` is for a running HTTP instance. Do not point both at the same db.
 
 ### Organizing your vault
 
@@ -212,6 +330,39 @@ tags: [playbook, checklist]
 ```
 
 Then `query.py --tag playbook "…"` or `search_notes(..., tags=["playbook"])`.
+
+### Asset assessment
+
+Source can also keep a risk assessment per asset and say which assets are due for a security test.
+Describe an asset once in `source/assets/<slug>.md` (the answers of a risk questionnaire as
+frontmatter, the repositories it is built from, the date of its last test). Notes that carry
+`repo` and `change` count as change to those repositories, and notes tagged `finding` count against
+the asset. From those, Source works out for each asset how much the last test is still worth
+(`confidence`), a status (`Assured`, `Drifting`, `Test now`, ...) and one boolean,
+`scan_requested`.
+
+```bash
+.venv/bin/python assets.py                 # the table for ./source, without a server
+curl http://127.0.0.1:7801/assets          # the same from a running instance
+```
+
+The HTTP service re-assesses after every rebuild (`/ingest`, `/reindex`, `--watch`) and on every
+`GET /assets`, and keeps the change events in `index/source.state.sqlite`, next to the index, so
+they outlive index rebuilds and deleted notes. `build_index.py` does not do this; `assets.py` does.
+
+With `SMITH_SCHEDULER_ENABLED=1`, `SMITH_SCHEDULER_URL` and a producer token in
+`SMITH_PRODUCER_TOKEN` (or `SMITH_PRODUCER_TOKEN_FILE`), the HTTP service also proposes a scan to
+agent-smith's Scan Scheduler for every asset that asks for one, declares a `target` and is on the
+allow-list in `source/assets/_config.md`. The proposal waits in agent-smith's Proposals tab until a
+person accepts or removes it. It is off by default; see
+[docs/assets.md](docs/assets.md#8-proposing-scans-to-agent-smith) for the setup, what is sent, the
+lifecycle and what is untested.
+
+Read [docs/assets.md](docs/assets.md) before relying on it: the file format, the formulas, what is
+derived and what is declared, the endpoints, and the limits. In short: the constants are
+uncalibrated placeholders, Source only sees notes about changes and not the repositories, a test
+resets the clock only when someone updates `last_test`, and anything on the machine that can post
+notes can move an asset's status.
 
 ## Development
 
@@ -249,6 +400,10 @@ numbers before trusting any single configuration.
 | Reranker | `--reranker NAME`, or `none` to disable | `Xenova/ms-marco-MiniLM-L-6-v2` |
 | Index location | `build_index.py --db PATH`, `SOURCE_DB=` for the MCP server | `./index/source.sqlite` |
 | Instance name | `INSTANCE=` (used by MCP and `/health`) | `source` |
+| Live reindex (HTTP service) | `serve_http.py --watch [--interval SECONDS]` | off; interval `2.0`, minimum `0.1` |
+| Asset assessment constants | frontmatter of `<vault>/assets/_config.md` | see [docs/assets.md](docs/assets.md#constants) |
+| Scan proposals to agent-smith (HTTP service) | `SMITH_SCHEDULER_ENABLED=1`, `SMITH_SCHEDULER_URL=`, `SMITH_PRODUCER_TOKEN=` or `SMITH_PRODUCER_TOKEN_FILE=`; `scan_targets` in `<vault>/assets/_config.md` | off; see [docs/assets.md](docs/assets.md#8-proposing-scans-to-agent-smith) |
+| Host names the HTTP service answers to | `SOURCE_ALLOWED_HOSTS=name[,name]` | `127.0.0.1`, `localhost`, `[::1]`; a request under any other `Host` gets `403`, which keeps web pages out ([docs/assets.md](docs/assets.md#7-limits)) |
 
 The models are recorded in the index, and queries always use the ones the index was built with.
 Changing a model therefore means a full rebuild (the incremental cache invalidates automatically).
@@ -264,11 +419,20 @@ source_rag.py        everything: chunking, embedding, SQLite index, hybrid searc
 build_index.py       builds index/source.sqlite (incremental; --full, --watch)
 query.py             terminal search (--mode, --path, --tag, --list)
 mcp_server.py        MCP server (stdio) for Claude Code / opencode
-serve_http.py        stdlib localhost HTTP service (/health, /list, /search, /ingest)
+serve_http.py        stdlib localhost HTTP service (/health, /list, /search, /ingest for SARIF or
+                     free-form notes, /reindex, /assets; --watch reindexes vault changes by itself)
+assets.py            asset assessment: asset files, change events, the change log in
+                     index/source.state.sqlite, the live evidence clock; also a small CLI
+asset_model.py       the risk model itself, a pure port of the draft questionnaire
+proposals.py         scan proposals to agent-smith's Scan Scheduler for assets that are due
+                     (off by default; made by the HTTP service, approved by a person)
+docs/assets.md       asset assessment: formats, formulas, endpoints, limits
 run_instance.sh      helper to launch one named HTTP instance under .venv
 eval_retrieval.py    quality benchmark
 eval/questions.json  your retrieval benchmark questions (starts as [])
-tests/               unit tests (run without the ML deps, via a fake embedder)
+tests/               unit tests (run without the ML deps, via a fake embedder);
+                     tests/fixtures/ holds the questionnaire's JavaScript model and what it
+                     returns for 839 answer sets, written by tests/make_calculator_golden.js
 pyproject.toml       packaging + console scripts + pytest config
 Makefile             common tasks (install, build, watch, query, test, eval, clean)
 requirements*.txt    runtime deps, and -dev adds pytest; -ci is the pinned, hashed set CI installs
