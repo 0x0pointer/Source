@@ -25,7 +25,8 @@ source-http = "serve_http:main"
 source-query = "query:main"
 
 [tool.setuptools]
-py-modules = ["source_rag", "build_index", "query", "mcp_server", "serve_http", "eval_retrieval"]
+py-modules = ["source_rag", "build_index", "query", "mcp_server", "serve_http", "eval_retrieval",
+              "asset_model"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
