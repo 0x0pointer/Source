@@ -760,8 +760,13 @@ def call(endpoint: Endpoint, token: Secret, method: str, path: str, body: dict |
     so that an answer that drips in byte by byte, status line and headers included, ends as a
     timeout too. The watchdog shuts the socket down, which wakes the read that is blocked."""
     if endpoint.scheme == "https":
+        # The default context already verifies the certificate chain and the host name; both
+        # are set again here so that the requirement is visible and cannot be lost silently.
+        context = ssl.create_default_context()
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
         con = http.client.HTTPSConnection(endpoint.host, endpoint.port, timeout=timeout,
-                                          context=ssl.create_default_context())
+                                          context=context)
     else:
         con = http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=timeout)
     headers = {"Authorization": "Bearer " + token.reveal(), "Accept": "application/json",

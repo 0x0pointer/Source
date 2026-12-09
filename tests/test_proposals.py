@@ -911,7 +911,7 @@ def test_note_content_reaches_nothing_but_the_reason(tmp_path, fake):
 
 def test_reason_and_label_are_one_bounded_printable_line(kit, fake):
     entry = A.find_entry(kit.report(), "payments-api")
-    entry = {**entry, "name": "Pay‮ments\n\tAPI " + "x" * 500,
+    entry = {**entry, "name": "Pay\u202ements\n\tAPI " + "x" * 500,
              "request_reasons": ["line one\nline two\x00\x1b[31m", "y" * 2000]}
     candidate = P.decide(entry, P.parse_allow_list(["api.example.test"])).candidate
     for text in (candidate.reason, candidate.label):
