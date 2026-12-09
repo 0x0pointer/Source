@@ -6,7 +6,7 @@ there for the full description, the guardrails and the server setup.
 
 | Workflow | What it does |
 |---|---|
-| `workflows/issue-to-pr/` | Builds an issue a maintainer labelled `fabro-approved`: spec, human approval of the spec, code, checks, one independent review (standard, or security for sensitive changes), draft pull request. |
+| `workflows/issue-to-pr/` | Builds an issue a maintainer labelled `fabro-approved`: spec, code, checks, one independent review (standard, or security for sensitive changes), draft pull request. |
 | `workflows/fix-ci/` | Repairs a Fabro pull request whose CI checks failed, on the same branch. At most three rounds per pull request. |
 
 Both are started by their Fabro automation (on a schedule, or with the Run
