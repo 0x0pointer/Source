@@ -67,9 +67,10 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -99,11 +100,14 @@ SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
 SEGMENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 TAG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 LINK_FIELDS = ("repo", "asset", "change", "lines", "date")   # note frontmatter besides tags, in this order
-INVALID_NOTE_ID = "invalid note id"
-BODY_TOO_LARGE = "request body too large"
-NOT_FOUND = "not found"
-REBUILD_FAILED = "rebuild failed"
-ASSESSMENT_FAILED = "assessment failed"
+
+# Multi-vault ("namespace") mode. A namespace is an immediate subdirectory of --vaults-root whose
+# name is a valid slug (assets.valid_slug: lowercase, starts alnum, ._- only, <=80 chars; that rule
+# already rejects a leading '.' or '_', "..", "/" and absolute paths). Each namespace gets its own
+# ServiceState -> its own vault, embedding index, change log and assets, served under /v/<ns>/....
+NAMESPACE_INDEX_DIR = ".index"                 # default --index-root is <vaults-root>/.index
+# In multi mode these unprefixed routes answer 400: the caller must use /v/<ns>/... instead.
+NAMESPACE_ROUTES = frozenset({"/search", "/ingest", "/reindex", "/assets", "/list"})
 
 
 class ServiceState:
@@ -127,6 +131,18 @@ class ServiceState:
         self.index = None
         self.meta = None
         self.watcher = None
+        # Concurrency (multi-vault mode runs on a threaded server; single mode leaves both locks
+        # uncontended, so behaviour is unchanged). `_build_lock` serialises this namespace's two
+        # rebuild sources — a watcher tick on the serve thread and an /ingest|/reindex on a request
+        # thread — plus every refresh_assets, restoring the single-writer invariant per index; it is
+        # re-entrant because rebuild_and_reload calls refresh_assets. `_index_lock` guards only the
+        # short index-reference swap and an in-flight reader count: a search takes it just long
+        # enough to grab the current Index, so a long rebuild never blocks a search, and a retired
+        # index is closed only once the last reader still holding it is done (deferred close).
+        self._build_lock = threading.RLock()
+        self._index_lock = threading.Lock()
+        self._readers = 0
+        self._retired = []
         # `now` (-> datetime) is what the asset assessment counts days from; tests inject it
         self.assets = A.AssetService(self.vault, self.db_path, now=now, log=assets_log)
         self.assets_error = None    # why the last assessment failed; None when it worked
@@ -153,52 +169,93 @@ class ServiceState:
 
     def close(self):
         self.scheduler.close()
-        if self.index is not None:
-            self.index.close()
+        with self._index_lock:
+            # Honour the reader refcount, exactly as set_index() does: if a search still holds the
+            # current index, retire it and let the last release_index() close it. Otherwise
+            # unregistering a namespace (Registry.discover() for a removed subdirectory, on the serve
+            # thread) would close the sqlite connection out from under an in-flight /v/<ns>/search.
+            if self.index is not None and self.index not in self._retired:
+                self._retired.append(self.index)
             self.index = None
+            if self._readers == 0:
+                retired, self._retired = self._retired, []
+                for index in retired:
+                    try:
+                        index.close()
+                    except Exception:
+                        pass
+
+    def acquire_index(self):
+        """The current index, with this reader counted so a concurrent swap will not close it
+        from under us. Pair every call with release_index() in a finally."""
+        with self._index_lock:
+            self._readers += 1
+            return self.index
+
+    def release_index(self):
+        with self._index_lock:
+            self._readers -= 1
+            if self._readers == 0 and self._retired:
+                retired, self._retired = self._retired, []
+                for index in retired:
+                    try:
+                        index.close()
+                    except Exception:
+                        pass
 
     def set_index(self, index):
-        old = self.index
-        self.index = index
-        self.meta = getattr(index, "meta", None)
-        if old is not None and old is not index:
-            old.close()
+        """Publish a new index. The old one is closed now if no reader holds it, else retired for
+        the last reader to close (single mode: no reader ever holds it, so it closes immediately)."""
+        with self._index_lock:
+            old = self.index
+            self.index = index
+            self.meta = getattr(index, "meta", None)
+            if old is not None and old is not index:
+                if self._readers == 0:
+                    old.close()
+                else:
+                    self._retired.append(old)
 
     def reload_index(self):
         new_index = self.index_factory(self.db_path)
         self.set_index(new_index)
 
     def rebuild_and_reload(self):
-        # Snapshot before the build: a file edited while it runs then still differs from the
-        # baseline. Recorded whether the build works or not, so the watcher neither repeats a
-        # rebuild /ingest or /reindex just did nor retries a failed one until a file changes.
-        seen = self.watcher.capture() if self.watcher is not None else None
-        try:
-            meta = self.builder(self.vault, self.db_path, self.model, self.exts, self.cache_dir,
-                                log=self.log, reranker=self.reranker, full=False)
-            self.reload_index()
-        finally:
-            if seen is not None:
-                self.watcher.mark(seen)
-        self.meta = meta
-        if self.watcher is not None:
-            self.watcher.clear_failure()
-        self.refresh_assets()
-        return meta
+        # Held for the whole write+build+swap so the watcher tick and an /ingest|/reindex cannot
+        # overlap on one namespace; cross-namespace rebuilds hold different locks and run freely.
+        with self._build_lock:
+            # Snapshot before the build: a file edited while it runs then still differs from the
+            # baseline. Recorded whether the build works or not, so the watcher neither repeats a
+            # rebuild /ingest or /reindex just did nor retries a failed one until a file changes.
+            seen = self.watcher.capture() if self.watcher is not None else None
+            try:
+                meta = self.builder(self.vault, self.db_path, self.model, self.exts, self.cache_dir,
+                                    log=self.log, reranker=self.reranker, full=False)
+                self.reload_index()
+            finally:
+                if seen is not None:
+                    self.watcher.mark(seen)
+            self.meta = meta
+            if self.watcher is not None:
+                self.watcher.clear_failure()
+            self.refresh_assets()
+            return meta
 
     def refresh_assets(self):
         """Sync the change log with the vault, assess every asset, record status changes.
         Returns the report, or None after logging one line: whatever goes wrong in the
-        assessment layer must not fail the rebuild, request or watcher tick that got here."""
-        try:
-            report = self.assets.refresh()
-        except Exception as exc:
-            self.assets_error = _describe(exc)
-            self.assets.say(f"assets: assessment failed: {self.assets_error}")
-            return None
-        self.assets_error = None
-        self.scheduler.after_refresh(report)    # the "proposal" blocks, and the worker's plan
-        return report
+        assessment layer must not fail the rebuild, request or watcher tick that got here.
+        Held under the build lock because AssetService and its state file are not thread-safe."""
+        with self._build_lock:
+            try:
+                report = self.assets.refresh()
+            except Exception as exc:
+                self.assets_error = _describe(exc)
+                self.assets.say(f"assets: assessment failed: {self.assets_error}")
+                return None
+            self.assets_error = None
+            self.scheduler.after_refresh(report)    # the "proposal" blocks, and the worker's plan
+            return report
 
     def assets_summary(self) -> dict:
         """The /health view: counts from the last refresh's inputs, scored at this moment.
@@ -211,6 +268,9 @@ class ServiceState:
         if self.assets_error is not None:
             summary["error"] = self.assets_error
         return summary
+
+    def has_indexable_files(self) -> bool:
+        return any(True for _ in R.iter_files(self.vault, self.exts))
 
     def status_payload(self) -> dict:
         payload = {
@@ -325,9 +385,8 @@ class VaultWatcher:
         return True
 
     def sync(self) -> bool:
-        """Rebuild + reload now. A failure (source_rag.build() raises SystemExit, e.g. when the
-        vault folder is gone) is logged in one line and kept out of the serve loop; the old index
-        stays."""
+        """Rebuild + reload now. A failure (source_rag.build() raises SystemExit, e.g. for an
+        empty vault) is logged in one line and kept out of the serve loop; the old index stays."""
         try:
             meta = self.state.rebuild_and_reload()
         except (Exception, SystemExit) as exc:
@@ -348,6 +407,166 @@ class VaultWatcher:
             out["watch_failed_at"] = self.failed_at
             out["watch_error"] = self.error
         return out
+
+
+class Registry:
+    """Multi-vault mode: one Source instance hosting many isolated namespaces.
+
+    A namespace is an immediate subdirectory of `vaults_root` whose name is a valid slug. Each one
+    gets its own ServiceState (own vault + <index_root>/<ns>.sqlite index + <ns>.state.sqlite + own
+    per-vault VaultWatcher), so concurrent scans bound to different namespaces never share an index
+    or a rebuild loop. Scan proposals are off for namespaces (scheduler=None, so no worker thread).
+
+    tick() runs on the serve thread from the threaded server's service_actions(): it ticks every
+    namespace's watcher (so each rebuilds only when ITS files change) and, every `discover_interval`
+    seconds, re-scans `vaults_root` to register a new subdirectory and unregister a removed one.
+    Requests are served on their own threads, so a slow rebuild here never blocks another namespace.
+    """
+
+    def __init__(self, vaults_root, index_root=None, *, state_kwargs=None, log=None,
+                 clock=time.monotonic, discover_interval=DEFAULT_WATCH_INTERVAL):
+        self.vaults_root = Path(vaults_root).expanduser().resolve()
+        self.index_root = (Path(index_root).expanduser().resolve() if index_root is not None
+                           else self.vaults_root / NAMESPACE_INDEX_DIR)
+        self.state_kwargs = dict(state_kwargs or {})
+        self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
+        self.clock = clock
+        self.discover_interval = discover_interval
+        self._lock = threading.Lock()
+        self.namespaces = {}            # name -> ServiceState
+        self._discover_next = self.clock() + self.discover_interval
+        self.vaults_root.mkdir(parents=True, exist_ok=True)
+        self.index_root.mkdir(parents=True, exist_ok=True)
+        self.discover()
+
+    def _say(self, message: str):
+        try:
+            self.log(message)
+        except Exception:
+            pass
+
+    def _is_namespace_dir(self, name: str) -> bool:
+        # valid_slug already bars a leading '.'/'_', '..', '/' and absolute paths; a symlink is
+        # skipped so a namespace can never resolve outside vaults_root.
+        if name.startswith((".", "_")) or not A.valid_slug(name):
+            return False
+        full = self.vaults_root / name
+        return not full.is_symlink() and full.is_dir()
+
+    def _build_state(self, name: str) -> ServiceState:
+        return ServiceState(
+            vault=self.vaults_root / name,
+            db_path=self.index_root / f"{name}.sqlite",
+            watch=True,
+            scheduler=None,               # proposals off for namespaces: no worker thread
+            **self.state_kwargs,
+        )
+
+    def get(self, name):
+        with self._lock:
+            return self.namespaces.get(name)
+
+    def names(self):
+        with self._lock:
+            return sorted(self.namespaces)
+
+    def create(self, name: str) -> str:
+        """Make and register a namespace. Returns "created", or "exists" if its directory is
+        already present (409). `name` must already be a valid slug (the caller checks)."""
+        with self._lock:
+            if name in self.namespaces:
+                return "exists"
+            vault = self.vaults_root / name
+            if vault.exists() or vault.is_symlink():
+                return "exists"
+            try:
+                vault.mkdir()             # fresh, empty, inside vaults_root: cannot escape it
+            except FileExistsError:
+                # The directory appeared between exists() and mkdir() (auto-discovery supports
+                # dropping a subdirectory, so another process can create it in that window). Treat
+                # it as an already-present namespace (409), never let it propagate as a 500.
+                return "exists"
+            self.namespaces[name] = self._build_state(name)
+            self._say(f"namespace: created {name}")
+            return "created"
+
+    def discover(self):
+        """Register new valid subdirectories, unregister removed ones. Builds states outside the
+        registry lock so a populated namespace's initial build never blocks get()/list()."""
+        try:
+            names = os.listdir(self.vaults_root)
+        except OSError as exc:
+            self._say(f"namespace: cannot scan {self.vaults_root}: {_describe(exc)}")
+            return
+        present = {name for name in names if self._is_namespace_dir(name)}
+        with self._lock:
+            to_add = [name for name in present if name not in self.namespaces]
+            to_remove = [name for name in self.namespaces if name not in present]
+        for name in to_add:
+            try:
+                state = self._build_state(name)
+            except Exception as exc:
+                self._say(f"namespace: could not register {name}: {_describe(exc)}")
+                continue
+            with self._lock:
+                if name in self.namespaces:   # create() won the race
+                    state.close()
+                else:
+                    self.namespaces[name] = state
+                    self._say(f"namespace: registered {name}")
+        for name in to_remove:
+            with self._lock:
+                state = self.namespaces.pop(name, None)
+            if state is not None:
+                state.close()
+                self._say(f"namespace: unregistered {name}")
+
+    def tick(self):
+        """Called from the threaded server's service_actions() on the serve thread."""
+        for state in list(self.namespaces.values()):
+            if state.watcher is not None:
+                state.watcher.tick()
+        if self.clock() >= self._discover_next:
+            self._discover_next = self.clock() + self.discover_interval
+            self.discover()
+
+    def entry(self, name: str) -> dict:
+        """The GET /v list row for one namespace: {name, files, chunks, ready, rebuilt_at}."""
+        state = self.get(name)
+        if state is None:
+            return {"name": name}
+        meta = state.meta if isinstance(state.meta, dict) else {}
+        return {
+            "name": name,
+            "files": meta.get("files"),
+            "chunks": meta.get("chunks"),
+            "ready": state.ready,
+            "rebuilt_at": state.watcher.rebuilt_at if state.watcher is not None else None,
+        }
+
+    def listing(self) -> list:
+        return [self.entry(name) for name in self.names()]
+
+    def health(self) -> dict:
+        names = self.names()
+        return {
+            "mode": "multi",
+            "instance": self.state_kwargs.get("instance", R.INSTANCE),
+            "vaults_root": str(self.vaults_root),
+            "index_root": str(self.index_root),
+            "count": len(names),
+            "namespaces": [self.entry(name) for name in names],
+        }
+
+    def close(self):
+        with self._lock:
+            states = list(self.namespaces.values())
+            self.namespaces = {}
+        for state in states:
+            try:
+                state.close()
+            except Exception:
+                pass
 
 
 def _now() -> str:
@@ -376,324 +595,442 @@ def extra_hosts(env) -> tuple:
     return tuple(part.strip().lower() for part in env.get(ALLOWED_HOSTS_ENV, "").split(",") if part.strip())
 
 
-def _parse_k(raw_k: str | None) -> int:
-    if raw_k in (None, ""):
-        return 3
-    try:
-        k = int(raw_k)
-    except ValueError:
-        raise ValueError("k must be an integer") from None
-    return max(1, min(k, 20))
+def make_server(state: ServiceState | None = None, *, host: str = HOST, port: int = 8000,
+                allowed_hosts=(), registry: "Registry | None" = None) -> HTTPServer:
+    """Single mode (registry is None): exactly as before — one ServiceState, a plain HTTPServer
+    whose one thread serves and ticks the watcher/scheduler. Multi mode (registry given): a
+    threaded server routing /v/<ns>/... to per-namespace states; the same handler bodies serve
+    both, so a single-vault route and its /v/<ns>/ twin behave identically."""
+    local_hosts = LOCAL_HOSTS | {host.lower()} | {name.lower() for name in allowed_hosts}
 
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "SourceHTTP/0.1"
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "SourceHTTP/0.1"
+        def _refused(self) -> bool:
+            """Answer 403 to a request that a web page could have sent, and say so.
 
-    def _refused(self) -> bool:
-        """Answer 403 to a request that a web page could have sent, and say so.
+            The service has no authentication and listens on this machine only. A page in the
+            operator's browser can still reach it: by pointing its own host name at 127.0.0.1
+            (DNS rebinding) it becomes same-origin, reads /assets and /health and posts notes
+            to /ingest, which can make an asset due and so make Source propose a scan. Such a
+            request carries the page's host name, so every route refuses a Host that is not
+            this machine's. A request without a Host header is not from a browser."""
+            header = self.headers.get("Host")
+            if header is None or host_name(header) in local_hosts:
+                return False
+            self.close_connection = True         # a body that was sent with it is not read
+            self._error(HTTPStatus.FORBIDDEN, f"this service answers on this machine only; the Host header "
+                        f"names another host (see {ALLOWED_HOSTS_ENV})")
+            return True
 
-        The service has no authentication and listens on this machine only. A page in the
-        operator's browser can still reach it: by pointing its own host name at 127.0.0.1
-        (DNS rebinding) it becomes same-origin, reads /assets and /health and posts notes
-        to /ingest, which can make an asset due and so make Source propose a scan. Such a
-        request carries the page's host name, so every route refuses a Host that is not
-        this machine's. A request without a Host header is not from a browser."""
-        header = self.headers.get("Host")
-        if header is None or host_name(header) in self.server.local_hosts:
-            return False
-        self.close_connection = True         # a body that was sent with it is not read
-        self._error(HTTPStatus.FORBIDDEN, f"this service answers on this machine only; the Host header "
-                    f"names another host (see {ALLOWED_HOSTS_ENV})")
-        return True
+        def _cross_origin(self) -> bool:
+            """Answer 403 to a request a browser marks as coming from a page. Browsers label such
+            requests; curl and other local clients do not."""
+            fetch_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+            if self.headers.get("Origin") is None and fetch_site in {"", "none", "same-origin"}:
+                return False
+            self.close_connection = True
+            self._error(HTTPStatus.FORBIDDEN, "cross-origin requests are not allowed")
+            return True
 
-    def _cross_origin(self) -> bool:
-        """Answer 403 to a request a browser marks as coming from a page. Browsers label such
-        requests; curl and other local clients do not."""
-        fetch_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-        if self.headers.get("Origin") is None and fetch_site in {"", "none", "same-origin"}:
-            return False
-        self.close_connection = True
-        self._error(HTTPStatus.FORBIDDEN, "cross-origin requests are not allowed")
-        return True
+        def setup(self):
+            # Nothing else runs while this thread waits for a client: no other request and no
+            # --watch check. So a connection gets less time to send its request line and
+            # headers than a request that has started gets to send its body.
+            self.timeout = min(IDLE_CONNECTION_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS)
+            super().setup()
 
-    def setup(self):
-        # Nothing else runs while this thread waits for a client: no other request and no
-        # --watch check. So a connection gets less time to send its request line and
-        # headers than a request that has started gets to send its body.
-        self.timeout = min(IDLE_CONNECTION_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS)
-        super().setup()
+        def parse_request(self):
+            ok = super().parse_request()
+            self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
+            return ok
 
-    def parse_request(self):
-        ok = super().parse_request()
-        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
-        return ok
+        def log_message(self, format, *args):
+            return
 
-    def log_message(self, format, *args):
-        return
+        @property
+        def state(self) -> ServiceState:
+            return self.server.source_state
 
-    @property
-    def state(self) -> ServiceState:
-        return self.server.source_state
+        @property
+        def registry(self):
+            return getattr(self.server, "registry", None)
 
-    def _send_json(self, status: int, payload: dict):
-        self._send_body(status, json.dumps(payload).encode())
+        def _send_json(self, status: int, payload: dict):
+            self._send_body(status, json.dumps(payload).encode())
 
-    def _send_body(self, status: int, body: bytes):
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        def _send_body(self, status: int, body: bytes):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    def _error(self, status: int, message: str):
-        self._send_json(status, {"error": message})
+        def _error(self, status: int, message: str):
+            self._send_json(status, {"error": message})
 
-    def _json_media_type(self) -> str:
-        return self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        def _json_media_type(self) -> str:
+            return self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
 
-    def _discard_body(self, remaining: int):
-        """Read and drop an oversized body so the client can still receive the error."""
-        while remaining > 0:
-            chunk = self.rfile.read(min(65536, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-
-    def _read_body(self, *, missing_length_is_empty: bool = False) -> bytes:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
-            if missing_length_is_empty:
+        def _read_body(self, *, missing_length_is_empty: bool = False) -> bytes:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None and missing_length_is_empty:
                 return b""
+            if raw_len is not None:
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    raise ValueError("invalid Content-Length")
+                if content_length > MAX_BODY_BYTES:
+                    remaining = content_length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                    raise OverflowError("request body too large")
+                return self.rfile.read(max(content_length, 0))
             raw = self.rfile.read(MAX_BODY_BYTES + 1)
             if len(raw) > MAX_BODY_BYTES:
-                raise OverflowError(BODY_TOO_LARGE)
+                raise OverflowError("request body too large")
             return raw
-        try:
-            content_length = int(raw_len)
-        except ValueError:
-            raise ValueError("invalid Content-Length")
-        if content_length > MAX_BODY_BYTES:
-            self._discard_body(content_length)
-            raise OverflowError(BODY_TOO_LARGE)
-        # a negative length must not turn into read(-1), which waits for the client to hang up
-        return self.rfile.read(max(content_length, 0))
 
-    def _read_json(self):
-        raw = self._read_body()
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("malformed JSON") from exc
-        if not isinstance(data, dict):
-            raise ValueError("JSON body must be an object")
-        return data
-
-    def _require_ready(self) -> bool:
-        if self.state.ready:
-            return True
-        self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
-        return False
-
-    def do_GET(self):
-        if self._refused():
-            return
-        parsed = urlparse(self.path)
-        if parsed.path == "/health":
-            payload = self.state.status_payload()
-            payload["assets"] = self.state.assets_summary()
-            payload["scheduler"] = self.state.scheduler.health()
-            self._send_json(HTTPStatus.OK, payload)
-            return
-        if parsed.path == "/assets" or parsed.path.startswith("/assets/"):
-            # needs the vault and the state file, not the index: no _require_ready()
-            self._handle_assets(parsed.path)
-            return
-        if parsed.path == "/list":
-            if not self._require_ready():
-                return
-            payload = self.state.status_payload()
-            payload["notes"] = self.state.index.list_notes()
-            self._send_json(HTTPStatus.OK, payload)
-            return
-        if parsed.path == "/search":
-            if not self._require_ready():
-                return
-            self._handle_search(parsed.query)
-            return
-        self._error(HTTPStatus.NOT_FOUND, NOT_FOUND)
-
-    def _handle_assets(self, path: str):
-        slug = None if path == "/assets" else path[len("/assets/"):]
-        # the slug is only ever compared with the assets that were loaded, never made a path
-        if slug is not None and not A.valid_slug(slug):
-            self._error(HTTPStatus.BAD_REQUEST, "invalid asset slug")
-            return
-        report = self.state.refresh_assets()
-        if report is None:
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, ASSESSMENT_FAILED)
-            return
-        if slug is None:
-            payload = {"instance": self.state.instance, **A.listing(report)}
-        else:
-            entry = A.find_entry(report, slug)
-            if entry is None:
-                self._error(HTTPStatus.NOT_FOUND, "no such asset")
-                return
-            payload = {"instance": self.state.instance, "generated_at": report["generated_at"], **entry}
-        try:
-            body = json.dumps(payload, allow_nan=False).encode()
-        except ValueError:
-            # a number that JSON cannot hold (Infinity, NaN) must not go out as a 200
-            self.state.assets.say("assets: assessment failed: the report holds a number that is not finite")
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, ASSESSMENT_FAILED)
-            return
-        self._send_body(HTTPStatus.OK, body)
-
-    def _handle_search(self, query_string: str):
-        params = parse_qs(query_string, keep_blank_values=True)
-        query = (params.get("q", [""])[0] or "").strip()
-        if not query:
-            self._error(HTTPStatus.BAD_REQUEST, "q is required")
-            return
-
-        try:
-            k = _parse_k(params.get("k", [None])[0])
-        except ValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, str(exc))
-            return
-
-        mode = (params.get("mode", ["hybrid"])[0] or "hybrid").strip()
-        if mode not in ALLOWED_MODES:
-            self._error(HTTPStatus.BAD_REQUEST, "mode must be hybrid, vector, or keyword")
-            return
-
-        path_filter = params.get("path", [None])[0]
-        tags = []
-        for raw in params.get("tags", []):
-            tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
-        tags = tags or None
-
-        hits = self.state.index.search(query, k, mode, path_filter, rerank=True, tags=tags)
-        results = []
-        for rank, hit in enumerate(hits, 1):
-            item = {"rank": rank, **hit, "display": R.format_search_hit(hit, rank)}
-            results.append(item)
-        self._send_json(HTTPStatus.OK, {"results": results, "display": R.format_search_hits(results)})
-
-    def do_POST(self):
-        if self._refused():
-            return
-        parsed = urlparse(self.path)
-        try:
-            if parsed.path == "/ingest":
-                self._handle_ingest()
-            elif parsed.path == "/reindex":
-                self._handle_reindex()
-            else:
-                self._error(HTTPStatus.NOT_FOUND, NOT_FOUND)
-        except TimeoutError:
-            # e.g. a Content-Length larger than the body that was sent
-            self.close_connection = True
+        def _read_json(self):
+            raw = self._read_body()
             try:
-                self._error(HTTPStatus.REQUEST_TIMEOUT, "timed out reading the request body")
-            except OSError:
-                pass
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("malformed JSON") from exc
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
 
-    def _ingest_payload(self) -> dict | None:
-        """The parsed JSON body of an /ingest request, or None after an error was sent."""
-        if self._json_media_type() not in INGEST_MEDIA_TYPES:
-            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                        "Content-Type must be application/json or application/sarif+json")
-            return None
-        try:
-            return self._read_json()
-        except OverflowError as exc:
-            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-        except ValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, str(exc))
-        return None
+        def _require_ready(self, state: ServiceState) -> bool:
+            if state.ready:
+                return True
+            self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+            return False
 
-    def _rebuild(self, before=None):
-        """Run `before` (writes), then rebuild + reload. Returns the build meta, or None
-        after sending the error response. source_rag.build() raises SystemExit when the vault
-        is not a directory, which would otherwise stop the whole server; an empty vault is not
-        an error, it builds an empty index."""
-        try:
-            if before is not None:
-                before()
-            return self.state.rebuild_and_reload()
-        except SystemExit:
-            if not self.state.vault.is_dir():
-                self._error(HTTPStatus.CONFLICT, "vault is not a directory")
+        def _health_payload(self, state: ServiceState) -> dict:
+            payload = state.status_payload()
+            payload["assets"] = state.assets_summary()
+            payload["scheduler"] = state.scheduler.health()
+            return payload
+
+        def _split_namespace(self, path: str):
+            """"/v/<ns>/<tail>" -> ("<ns>", "/<tail>"). tail is "/" for "/v/<ns>"."""
+            segments = path.split("/")          # ["", "v", ns, ...tail]
+            name = segments[2] if len(segments) > 2 else ""
+            tail = "/" + "/".join(segments[3:])
+            return name, tail
+
+        def do_GET(self):
+            if self._refused():
+                return
+            parsed = urlparse(self.path)
+            registry = self.registry
+            if registry is None:
+                if not self._get_route(self.state, parsed):
+                    self._error(HTTPStatus.NOT_FOUND, "not found")
+                return
+            path = parsed.path
+            if path == "/health":
+                self._send_json(HTTPStatus.OK, registry.health())
+                return
+            if path in ("/v", "/v/"):
+                self._send_json(HTTPStatus.OK, {"namespaces": registry.listing()})
+                return
+            if path.startswith("/v/"):
+                name, tail = self._split_namespace(path)
+                state = registry.get(name)
+                if state is None:
+                    self._error(HTTPStatus.NOT_FOUND, "no such namespace")
+                    return
+                if not self._get_route(state, parsed._replace(path=tail)):
+                    self._error(HTTPStatus.NOT_FOUND, "not found")
+                return
+            if path in NAMESPACE_ROUTES or path.startswith("/assets/"):
+                self._error(HTTPStatus.BAD_REQUEST, "multi-vault mode: use /v/<namespace>/… instead")
+                return
+            self._error(HTTPStatus.NOT_FOUND, "not found")
+
+        def _get_route(self, state: ServiceState, parsed) -> bool:
+            """A GET on one namespace's state. Shared by the single-vault routes and /v/<ns>/....
+            Returns True when the route matched (and a response was sent)."""
+            path = parsed.path
+            if path == "/health":
+                self._send_json(HTTPStatus.OK, self._health_payload(state))
+                return True
+            if path == "/assets" or path.startswith("/assets/"):
+                # needs the vault and the state file, not the index: no _require_ready()
+                self._handle_assets(state, path)
+                return True
+            if path == "/list":
+                index = state.acquire_index()
+                try:
+                    if index is None:
+                        self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+                        return True
+                    payload = state.status_payload()
+                    payload["notes"] = index.list_notes()
+                finally:
+                    state.release_index()
+                self._send_json(HTTPStatus.OK, payload)
+                return True
+            if path == "/search":
+                if not self._require_ready(state):
+                    return True
+                self._handle_search(state, parsed.query)
+                return True
+            return False
+
+        def _handle_assets(self, state: ServiceState, path: str):
+            slug = None if path == "/assets" else path[len("/assets/"):]
+            # the slug is only ever compared with the assets that were loaded, never made a path
+            if slug is not None and not A.valid_slug(slug):
+                self._error(HTTPStatus.BAD_REQUEST, "invalid asset slug")
+                return
+            report = state.refresh_assets()
+            if report is None:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "assessment failed")
+                return
+            if slug is None:
+                payload = {"instance": state.instance, **A.listing(report)}
             else:
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, REBUILD_FAILED)
-        except Exception:
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, REBUILD_FAILED)
-        return None
+                entry = A.find_entry(report, slug)
+                if entry is None:
+                    self._error(HTTPStatus.NOT_FOUND, "no such asset")
+                    return
+                payload = {"instance": state.instance, "generated_at": report["generated_at"], **entry}
+            try:
+                body = json.dumps(payload, allow_nan=False).encode()
+            except ValueError:
+                # a number that JSON cannot hold (Infinity, NaN) must not go out as a 200
+                state.assets.say("assets: assessment failed: the report holds a number that is not finite")
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "assessment failed")
+                return
+            self._send_body(HTTPStatus.OK, body)
 
-    def _handle_ingest(self):
-        # A page cannot post JSON across origins without a preflight, which is not answered
-        # here; this is the same rule as /reindex, for a note can make Source propose a scan.
-        if self._cross_origin():
-            return
-        payload = self._ingest_payload()
-        if payload is None:
-            return
+        def _handle_search(self, state: ServiceState, query_string: str):
+            params = parse_qs(query_string, keep_blank_values=True)
+            query = (params.get("q", [""])[0] or "").strip()
+            if not query:
+                self._error(HTTPStatus.BAD_REQUEST, "q is required")
+                return
 
-        try:
-            fmt, notes = parse_ingest_payload(payload)
-            validated = validate_notes(notes, self.state.vault)
-        except ValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, str(exc))
-            return
+            raw_k = params.get("k", [None])[0]
+            if raw_k in (None, ""):
+                k = 3
+            else:
+                try:
+                    k = int(raw_k)
+                except ValueError:
+                    self._error(HTTPStatus.BAD_REQUEST, "k must be an integer")
+                    return
+                k = max(1, min(k, 20))
 
-        def write_notes():
-            for note_path, note in validated:
-                write_note_file(note_path, render_markdown(note).encode("utf-8"))
+            mode = (params.get("mode", ["hybrid"])[0] or "hybrid").strip()
+            if mode not in ALLOWED_MODES:
+                self._error(HTTPStatus.BAD_REQUEST, "mode must be hybrid, vector, or keyword")
+                return
 
-        meta = self._rebuild(write_notes)
-        if meta is None:
-            return
-        response = self.state.status_payload()
-        response.update({"ingested": len(validated), "format": fmt, "meta": meta})
-        self._send_json(HTTPStatus.OK, response)
+            path_filter = params.get("path", [None])[0]
+            tags = []
+            for raw in params.get("tags", []):
+                tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
+            tags = tags or None
 
-    def _handle_reindex(self):
-        # A body-less POST is a CORS "simple request", so any web page could fire it at
-        # 127.0.0.1.
-        if self._cross_origin():
-            return
-        try:
-            self._read_body(missing_length_is_empty=True)
-        except OverflowError as exc:
-            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-            return
-        except ValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, str(exc))
-            return
-        meta = self._rebuild()
-        if meta is None:
-            return
-        response = self.state.status_payload()
-        response["meta"] = meta
-        self._send_json(HTTPStatus.OK, response)
+            # Hold a reader reference across the whole query: a concurrent rebuild may swap the
+            # index, but the old one is kept open until this read finishes (deferred close), so a
+            # search returns a coherent old-index or post-swap result, never a half-closed one.
+            index = state.acquire_index()
+            try:
+                if index is None:
+                    self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+                    return
+                hits = index.search(query, k, mode, path_filter, rerank=True, tags=tags)
+            finally:
+                state.release_index()
+            results = []
+            for rank, hit in enumerate(hits, 1):
+                item = {"rank": rank, **hit, "display": R.format_search_hit(hit, rank)}
+                results.append(item)
+            self._send_json(HTTPStatus.OK, {"results": results, "display": R.format_search_hits(results)})
 
+        def do_POST(self):
+            if self._refused():
+                return
+            parsed = urlparse(self.path)
+            registry = self.registry
+            try:
+                if registry is None:
+                    if not self._post_route(self.state, parsed):
+                        self._error(HTTPStatus.NOT_FOUND, "not found")
+                    return
+                path = parsed.path
+                if path in ("/v", "/v/"):
+                    self._handle_create(registry)
+                    return
+                if path.startswith("/v/"):
+                    name, tail = self._split_namespace(path)
+                    state = registry.get(name)
+                    if state is None:
+                        self._error(HTTPStatus.NOT_FOUND, "no such namespace")
+                        return
+                    if not self._post_route(state, parsed._replace(path=tail)):
+                        self._error(HTTPStatus.NOT_FOUND, "not found")
+                    return
+                if path in NAMESPACE_ROUTES:
+                    self._error(HTTPStatus.BAD_REQUEST, "multi-vault mode: use /v/<namespace>/… instead")
+                    return
+                self._error(HTTPStatus.NOT_FOUND, "not found")
+            except TimeoutError:
+                # e.g. a Content-Length larger than the body that was sent
+                self.close_connection = True
+                try:
+                    self._error(HTTPStatus.REQUEST_TIMEOUT, "timed out reading the request body")
+                except OSError:
+                    pass
 
-class Server(HTTPServer):
-    def service_actions(self):
-        # serve_forever() calls this on the serving thread after every poll and request.
-        watcher = self.source_state.watcher
-        if watcher is not None:
-            watcher.tick()
-        # every SMITH_SCHEDULER_INTERVAL: re-assess, so that time alone can make an asset
-        # due, and let the worker thread run a cycle. No network call is made here.
-        self.source_state.scheduler.tick(self.source_state.refresh_assets)
+        def _post_route(self, state: ServiceState, parsed) -> bool:
+            """A POST on one namespace's state. Shared by the single-vault routes and /v/<ns>/....
+            Returns True when the route matched (and a response was sent)."""
+            path = parsed.path
+            if path == "/ingest":
+                self._handle_ingest(state)
+                return True
+            if path == "/reindex":
+                self._handle_reindex(state)
+                return True
+            return False
 
+        def _handle_create(self, registry):
+            # Same cross-origin guard as /ingest and /reindex: creating a namespace is a write.
+            if self._cross_origin():
+                return
+            try:
+                payload = self._read_json()
+            except OverflowError as exc:
+                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+                return
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            name = payload.get("name")
+            if not A.valid_slug(name):
+                self._error(HTTPStatus.BAD_REQUEST,
+                            "name must be a slug: lowercase letters, digits, '.', '_', '-', "
+                            "starting with a letter or digit, at most 80 characters")
+                return
+            if registry.create(name) == "exists":
+                self._error(HTTPStatus.CONFLICT, "namespace already exists")
+                return
+            self._send_json(HTTPStatus.CREATED, {"created": True, **registry.entry(name)})
 
-def make_server(state: ServiceState, *, host: str = HOST, port: int = 8000, allowed_hosts=()) -> HTTPServer:
+        def _rebuild(self, state: ServiceState, before=None):
+            """Run `before` (writes), then rebuild + reload. Returns the build meta, or None
+            after sending the error response. source_rag.build() raises SystemExit, which
+            would otherwise stop the whole server."""
+            try:
+                if before is not None:
+                    before()
+                return state.rebuild_and_reload()
+            except SystemExit as exc:
+                if not state.vault.is_dir():
+                    self._error(HTTPStatus.CONFLICT, "vault is not a directory")
+                elif not state.has_indexable_files():
+                    message = exc.code if isinstance(exc.code, str) and exc.code else "vault has no indexable files"
+                    self._error(HTTPStatus.CONFLICT, message)
+                else:
+                    self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed")
+            except Exception:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed")
+            return None
+
+        def _handle_ingest(self, state: ServiceState):
+            # A page cannot post JSON across origins without a preflight, which is not answered
+            # here; this is the same rule as /reindex, for a note can make Source propose a scan.
+            if self._cross_origin():
+                return
+            if self._json_media_type() not in INGEST_MEDIA_TYPES:
+                self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                            "Content-Type must be application/json or application/sarif+json")
+                return
+            try:
+                payload = self._read_json()
+            except OverflowError as exc:
+                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+                return
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            try:
+                fmt, notes = parse_ingest_payload(payload)
+                validated = validate_notes(notes, state.vault)
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            def write_notes():
+                for note_path, note in validated:
+                    write_note_file(note_path, render_markdown(note).encode("utf-8"))
+
+            meta = self._rebuild(state, write_notes)
+            if meta is None:
+                return
+            response = state.status_payload()
+            response.update({"ingested": len(validated), "format": fmt, "meta": meta})
+            self._send_json(HTTPStatus.OK, response)
+
+        def _handle_reindex(self, state: ServiceState):
+            # A body-less POST is a CORS "simple request", so any web page could fire it at
+            # 127.0.0.1.
+            if self._cross_origin():
+                return
+            try:
+                self._read_body(missing_length_is_empty=True)
+            except OverflowError as exc:
+                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+                return
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            meta = self._rebuild(state)
+            if meta is None:
+                return
+            response = state.status_payload()
+            response["meta"] = meta
+            self._send_json(HTTPStatus.OK, response)
+
+    class Server(HTTPServer):
+        def service_actions(self):
+            # serve_forever() calls this on the serving thread after every poll and request.
+            watcher = self.source_state.watcher
+            if watcher is not None:
+                watcher.tick()
+            # every SMITH_SCHEDULER_INTERVAL: re-assess, so that time alone can make an asset
+            # due, and let the worker thread run a cycle. No network call is made here.
+            self.source_state.scheduler.tick(self.source_state.refresh_assets)
+
+    class MultiServer(ThreadingHTTPServer):
+        # Multi mode: each request on its own thread, so a slow request or a rebuild in one
+        # namespace does not block another. service_actions() still runs on the serve thread
+        # between polls, ticking every namespace's watcher and auto-discovery.
+        daemon_threads = True
+
+        def service_actions(self):
+            self.registry.tick()
+
+    if registry is not None:
+        server = MultiServer((host, port), Handler)
+        server.source_state = None
+        server.registry = registry
+        return server
+
     server = Server((host, port), Handler)
     server.source_state = state
-    server.local_hosts = LOCAL_HOSTS | {host.lower()} | {name.lower() for name in allowed_hosts}
+    server.registry = None
     return server
 
 
@@ -920,31 +1257,6 @@ def _tag_slug(value: str) -> str:
 
 # ───────────────────────────── notes → files ─────────────────────────────
 
-def _note_id(note) -> str:
-    if not isinstance(note, dict):
-        raise ValueError("each note must be an object")
-    note_id = note.get("id")
-    if not isinstance(note_id, str) or not note_id:
-        raise ValueError("note id must be a non-empty string")
-    return note_id
-
-
-def _note_fields(note: dict) -> tuple[str, str, list[str]]:
-    """Validated (title, text, tags) of one note."""
-    title = note.get("title")
-    text = note.get("text")
-    tags = note.get("tags", [])
-    if not isinstance(title, str) or not title.strip():
-        raise ValueError("note title must be a non-empty string")
-    if not isinstance(text, str):
-        raise ValueError("note text must be a string")
-    if tags is None:
-        tags = []
-    if not isinstance(tags, list) or not all(isinstance(tag, str) and valid_tag(tag) for tag in tags):
-        raise ValueError("note tags must be slug strings")
-    return title.strip(), text, tags
-
-
 def validate_notes(notes, vault: Path) -> list[tuple[Path, dict]]:
     if not isinstance(notes, list):
         raise ValueError("notes must be a list")
@@ -952,21 +1264,34 @@ def validate_notes(notes, vault: Path) -> list[tuple[Path, dict]]:
         raise ValueError("notes must not be empty")
     if len(notes) > MAX_NOTES:
         raise ValueError(f"too many notes; max {MAX_NOTES}")
-
     seen_ids = set()
     seen_paths = set()
     out = []
     for note in notes:
-        note_id = _note_id(note)
+        if not isinstance(note, dict):
+            raise ValueError("each note must be an object")
+        note_id = note.get("id")
+        title = note.get("title")
+        text = note.get("text")
+        tags = note.get("tags", [])
+        if not isinstance(note_id, str) or not note_id:
+            raise ValueError("note id must be a non-empty string")
         if note_id in seen_ids:
             raise ValueError("duplicate note ids")
         seen_ids.add(note_id)
-        title, text, tags = _note_fields(note)
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("note title must be a non-empty string")
+        if not isinstance(text, str):
+            raise ValueError("note text must be a string")
+        if tags is None:
+            tags = []
+        if not isinstance(tags, list) or not all(isinstance(tag, str) and valid_tag(tag) for tag in tags):
+            raise ValueError("note tags must be slug strings")
         note_path = note_path_for_id(vault, note_id)
         if note_path in seen_paths:
             raise ValueError("duplicate note targets")
         seen_paths.add(note_path)
-        clean = {"id": note_id, "title": title, "text": text, "tags": tags}
+        clean = {"id": note_id, "title": title.strip(), "text": text, "tags": tags}
         clean.update(note_links(note))
         try:
             # e.g. a lone surrogate from a "\ud800" JSON escape: refuse before any file is touched
@@ -1019,22 +1344,26 @@ def valid_tag(tag: str) -> bool:
 
 
 def note_path_for_id(vault: Path, note_id: str) -> Path:
-    if "\\" in note_id or "\x00" in note_id or note_id.startswith("/") or len(note_id) > MAX_NOTE_ID_CHARS:
-        raise ValueError(INVALID_NOTE_ID)
+    if "\\" in note_id or "\x00" in note_id:
+        raise ValueError("invalid note id")
+    if note_id.startswith("/") or len(note_id) > MAX_NOTE_ID_CHARS:
+        raise ValueError("invalid note id")
     parts = note_id.split("/")
+    if not parts:
+        raise ValueError("invalid note id")
     for part in parts:
         if part in {"", ".", ".."} or part.startswith(".") or any(ch not in SEGMENT_CHARS for ch in part):
-            raise ValueError(INVALID_NOTE_ID)
+            raise ValueError("invalid note id")
         if len(part) > MAX_SEGMENT_CHARS:
-            raise ValueError(INVALID_NOTE_ID)
+            raise ValueError("invalid note id")
     # a note below a directory the indexer skips would be written but never indexed
     if any(part.lower() in SKIP_DIR_NAMES for part in parts[:-1]):
-        raise ValueError(INVALID_NOTE_ID)
+        raise ValueError("invalid note id")
     note_path = (vault.joinpath(*parts[:-1]) / f"{parts[-1]}.md").resolve()
     try:
         relative = note_path.relative_to(vault)
     except ValueError as exc:
-        raise ValueError(INVALID_NOTE_ID) from exc
+        raise ValueError("invalid note id") from exc
     # asset definitions hold answers a person gave; a posted note must not replace one
     if relative.parts[0].lower() == A.ASSETS_DIR:
         raise ValueError("note ids under assets/ are reserved for asset definitions")
@@ -1079,11 +1408,43 @@ def main(argv=None):
                     help="index files added, edited or deleted in the vault while serving")
     ap.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL,
                     help=f"--watch poll interval in seconds (at least {MIN_WATCH_INTERVAL})")
+    ap.add_argument("--vaults-root", default=None,
+                    help="multi-vault mode: serve every namespace (immediate subdirectory) under "
+                         "this directory at /v/<namespace>/…; --vault/--db are ignored")
+    ap.add_argument("--index-root", default=None,
+                    help=f"where per-namespace indexes live (default <vaults-root>/{NAMESPACE_INDEX_DIR})")
     a = ap.parse_args(argv)
+
+    exts = {e if e.startswith(".") else f".{e}" for e in a.ext.lower().split(",") if e}
+
+    if a.vaults_root is not None:
+        # Multi mode. Each namespace is watched (so a new subdirectory is auto-discovered and a
+        # changed one is rebuilt), so --interval governs the discovery/watch cadence here too.
+        if not (math.isfinite(a.interval) and a.interval >= MIN_WATCH_INTERVAL):
+            ap.error(f"--interval must be a number of seconds, at least {MIN_WATCH_INTERVAL}")
+        registry = Registry(
+            vaults_root=Path(a.vaults_root),
+            index_root=Path(a.index_root) if a.index_root is not None else None,
+            discover_interval=a.interval,
+            state_kwargs=dict(instance=R.INSTANCE, model=a.model, reranker=a.reranker,
+                              exts=exts, watch_interval=a.interval),
+        )
+        server = make_server(port=a.port, allowed_hosts=extra_hosts(os.environ), registry=registry)
+        print(f"serving {R.INSTANCE} (multi-vault) on http://{HOST}:{server.server_port}")
+        print(f"hosting {len(registry.names())} namespaces under {registry.vaults_root} "
+              f"(indexes in {registry.index_root})")
+        try:
+            server.serve_forever(poll_interval=min(0.5, a.interval))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            registry.close()
+        return
+
     if a.watch and not (math.isfinite(a.interval) and a.interval >= MIN_WATCH_INTERVAL):
         ap.error(f"--interval must be a number of seconds, at least {MIN_WATCH_INTERVAL}")
 
-    exts = {e if e.startswith(".") else f".{e}" for e in a.ext.lower().split(",") if e}
     state = ServiceState(
         vault=Path(a.vault),
         db_path=Path(a.db),

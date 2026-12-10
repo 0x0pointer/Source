@@ -129,6 +129,13 @@ Or use the helper that sets `INSTANCE`, `SOURCE_VAULT`, and `SOURCE_DB` for you:
 agent-smith can then map `acme-prod -> http://127.0.0.1:7801` and
 `acme-stage -> http://127.0.0.1:7802` in its own `sources.yaml`.
 
+To host many engagements from **one** process instead of a port each, run with `--vaults-root DIR`:
+each sub-directory of `DIR` becomes an isolated **namespace** with its own vault, index, change log
+and assets, served under `/v/<namespace>/…` (for example `/v/acme-prod/search`). agent-smith binds a
+namespace by pointing its `sources.yaml` URL at that path (`acme-prod -> http://127.0.0.1:7801/v/acme-prod`),
+so no agent-smith change is needed. Single-vault mode (`--vault`/`--db`) is byte-for-byte unchanged.
+See [docs/multi-vault.md](docs/multi-vault.md).
+
 Add `--watch` to let the instance index files that show up in its vault by themselves:
 
 ```bash
@@ -401,6 +408,7 @@ numbers before trusting any single configuration.
 | Index location | `build_index.py --db PATH`, `SOURCE_DB=` for the MCP server | `./index/source.sqlite` |
 | Instance name | `INSTANCE=` (used by MCP and `/health`) | `source` |
 | Live reindex (HTTP service) | `serve_http.py --watch [--interval SECONDS]` | off; interval `2.0`, minimum `0.1` |
+| Multi-vault (HTTP service) | `serve_http.py --vaults-root DIR [--index-root DIR]` | off; each sub-dir is a namespace at `/v/<ns>/…` — see [docs/multi-vault.md](docs/multi-vault.md) |
 | Asset assessment constants | frontmatter of `<vault>/assets/_config.md` | see [docs/assets.md](docs/assets.md#constants) |
 | Scan proposals to agent-smith (HTTP service) | `SMITH_SCHEDULER_ENABLED=1`, `SMITH_SCHEDULER_URL=`, `SMITH_PRODUCER_TOKEN=` or `SMITH_PRODUCER_TOKEN_FILE=`; `scan_targets` in `<vault>/assets/_config.md` | off; see [docs/assets.md](docs/assets.md#8-proposing-scans-to-agent-smith) |
 | Host names the HTTP service answers to | `SOURCE_ALLOWED_HOSTS=name[,name]` | `127.0.0.1`, `localhost`, `[::1]`; a request under any other `Host` gets `403`, which keeps web pages out ([docs/assets.md](docs/assets.md#7-limits)) |
@@ -420,13 +428,15 @@ build_index.py       builds index/source.sqlite (incremental; --full, --watch)
 query.py             terminal search (--mode, --path, --tag, --list)
 mcp_server.py        MCP server (stdio) for Claude Code / opencode
 serve_http.py        stdlib localhost HTTP service (/health, /list, /search, /ingest for SARIF or
-                     free-form notes, /reindex, /assets; --watch reindexes vault changes by itself)
+                     free-form notes, /reindex, /assets; --watch reindexes vault changes by itself;
+                     --vaults-root hosts many isolated namespaces at /v/<ns>/… from one instance)
 assets.py            asset assessment: asset files, change events, the change log in
                      index/source.state.sqlite, the live evidence clock; also a small CLI
 asset_model.py       the risk model itself, a pure port of the draft questionnaire
 proposals.py         scan proposals to agent-smith's Scan Scheduler for assets that are due
                      (off by default; made by the HTTP service, approved by a person)
 docs/assets.md       asset assessment: formats, formulas, endpoints, limits
+docs/multi-vault.md  multi-vault mode: one instance hosting many isolated namespaces (--vaults-root)
 run_instance.sh      helper to launch one named HTTP instance under .venv
 eval_retrieval.py    quality benchmark
 eval/questions.json  your retrieval benchmark questions (starts as [])
