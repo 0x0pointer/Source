@@ -172,7 +172,10 @@ print('title:', issue['title'])
 
     install [
         shape=parallelogram, label="Install", max_retries=0, timeout="10m",
-        script="eval {{ inputs.install_command }}"
+        // Fabro 0.442 clones the sandbox without remote-tracking refs, and
+        // everything after this step compares against origin/main. The local
+        // main branch is the commit the run started from.
+        script="git rev-parse -q --verify refs/remotes/origin/main >/dev/null || git update-ref refs/remotes/origin/main refs/heads/main 2>/dev/null || git fetch -q --depth 1 origin main:refs/remotes/origin/main || echo warning: origin/main is not available in this sandbox; eval {{ inputs.install_command }}"
     ]
 
     // ------------------------------------------------------------------
