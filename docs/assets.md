@@ -758,8 +758,8 @@ producer token or writes to the `proposals` table: only the HTTP service propose
 - **A parked asset is only woken by recorded change or a spike.** If nothing writes change notes for
   it, it stays parked however old its last test is; that is the model's rule.
 - **Size.** Every `GET /assets` checks every note file for changes and scores every asset, on the
-  thread that also serves `/search` and `/ingest`. With tens of assets and a few thousand change
-  notes that takes milliseconds; at 500 assets and 20,000 change notes it was measured at roughly
+  worker thread that also serves `/search` and `/ingest`. With tens of assets and a few thousand
+  change notes that takes milliseconds; at 500 assets and 20,000 change notes it was measured at roughly
   half a second per call.
 - **Time zone.** Days are counted in the local time of the machine Source runs on.
 

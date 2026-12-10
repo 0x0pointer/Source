@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local JSON HTTP service for one Source vault/index pair.
+"""Local JSON HTTP service for one Source vault/index pair (FastAPI, served by uvicorn).
 
 Endpoints:
   GET  /health
@@ -62,23 +62,38 @@ must have a single writer.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import hashlib
 import json
 import math
 import os
+import socket
 import sys
 import threading
 import time
+import traceback
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+import uvicorn
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from starlette.concurrency import run_in_threadpool
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 import assets as A
 import proposals as P
 import source_rag as R
 
 HOST = "127.0.0.1"
+SERVER_HEADER = f"SourceHTTP/0.1 Python/{sys.version.split()[0]}"   # as http.server sent it
+LISTEN_BACKLOG = 128
+MULTI_REQUEST_THREADS = 64    # multi mode: requests in progress at once; more wait their turn
+MULTI_LIGHT_THREADS = 4       # ... plus these, for the answers that take no namespace's time
+NAMESPACE_WAITING_THREADS = 4  # ... of which one namespace's build lock may hold up this many
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})    # the Host names a request may carry
 ALLOWED_HOSTS_ENV = "SOURCE_ALLOWED_HOSTS"                      # more of them, comma separated
 MAX_BODY_BYTES = 1_000_000
@@ -87,8 +102,8 @@ MAX_TITLE_CHARS = 160
 MAX_SLUG_CHARS = 80
 MAX_SEGMENT_CHARS = 200       # one path segment of a note id (the file name gains ".md")
 MAX_NOTE_ID_CHARS = 512
-REQUEST_TIMEOUT_SECONDS = 10  # a stalled client must not hold the single-threaded server
-IDLE_CONNECTION_TIMEOUT_SECONDS = 2  # ... and one that has not even sent its headers, less so
+REQUEST_TIMEOUT_SECONDS = 10  # a client that stalls in its request body is answered 408
+IDLE_CONNECTION_TIMEOUT_SECONDS = 2  # ... and one that has not even sent its headers is dropped
 DEFAULT_WATCH_INTERVAL = 2.0  # seconds between --watch checks; also the debounce window
 MIN_WATCH_INTERVAL = 0.1      # every check walks and stats the whole vault
 MAX_WATCH_ERROR_CHARS = 200
@@ -131,14 +146,15 @@ class ServiceState:
         self.index = None
         self.meta = None
         self.watcher = None
-        # Concurrency (multi-vault mode runs on a threaded server; single mode leaves both locks
-        # uncontended, so behaviour is unchanged). `_build_lock` serialises this namespace's two
-        # rebuild sources — a watcher tick on the serve thread and an /ingest|/reindex on a request
-        # thread — plus every refresh_assets, restoring the single-writer invariant per index; it is
-        # re-entrant because rebuild_and_reload calls refresh_assets. `_index_lock` guards only the
-        # short index-reference swap and an in-flight reader count: a search takes it just long
-        # enough to grab the current Index, so a long rebuild never blocks a search, and a retired
-        # index is closed only once the last reader still holding it is done (deferred close).
+        # Concurrency (multi-vault mode serves requests on several worker threads; single mode
+        # runs requests and ticks on one, which leaves both locks uncontended). `_build_lock`
+        # serialises this namespace's two rebuild sources — a watcher tick on the tick thread and
+        # an /ingest|/reindex on a request thread — plus every refresh_assets, restoring the
+        # single-writer invariant per index; it is re-entrant because rebuild_and_reload calls
+        # refresh_assets. `_index_lock` guards only the short index-reference swap and an in-flight
+        # reader count: a search takes it just long enough to grab the current Index, so a long
+        # rebuild never blocks a search, and a retired index is closed only once the last reader
+        # still holding it is done (deferred close).
         self._build_lock = threading.RLock()
         self._index_lock = threading.Lock()
         self._readers = 0
@@ -172,7 +188,7 @@ class ServiceState:
         with self._index_lock:
             # Honour the reader refcount, exactly as set_index() does: if a search still holds the
             # current index, retire it and let the last release_index() close it. Otherwise
-            # unregistering a namespace (Registry.discover() for a removed subdirectory, on the serve
+            # unregistering a namespace (Registry.discover() for a removed subdirectory, on the tick
             # thread) would close the sqlite connection out from under an in-flight /v/<ns>/search.
             if self.index is not None and self.index not in self._retired:
                 self._retired.append(self.index)
@@ -312,11 +328,11 @@ def vault_snapshot(vault: Path, exts: set[str]) -> dict[str, tuple[int, int, int
 class VaultWatcher:
     """--watch: notice added, edited and deleted vault files and rebuild + reload.
 
-    Not a thread. The server calls tick() from HTTPServer.service_actions(), i.e. on the one
-    thread that also handles requests, in between requests. That is what keeps the index
-    single-writer: a watcher rebuild cannot overlap an /ingest or /reindex rebuild, and the
-    index swap cannot close an Index a /search is still reading, with no locks to get wrong.
-    The cost is the one /ingest already has: requests wait while a rebuild runs.
+    Not a thread. The server calls tick() from service_actions(), in single mode on the one
+    worker thread that also runs every request, in between requests. That is what keeps the
+    index single-writer: a watcher rebuild cannot overlap an /ingest or /reindex rebuild, and
+    the index swap cannot close an Index a /search is still reading, with no locks to get
+    wrong. The cost is the one /ingest already has: requests wait while a rebuild runs.
     """
 
     def __init__(self, state: ServiceState, *, interval: float = DEFAULT_WATCH_INTERVAL,
@@ -417,10 +433,10 @@ class Registry:
     per-vault VaultWatcher), so concurrent scans bound to different namespaces never share an index
     or a rebuild loop. Scan proposals are off for namespaces (scheduler=None, so no worker thread).
 
-    tick() runs on the serve thread from the threaded server's service_actions(): it ticks every
+    tick() runs on the server's one tick thread, from service_actions(): it ticks every
     namespace's watcher (so each rebuilds only when ITS files change) and, every `discover_interval`
     seconds, re-scans `vaults_root` to register a new subdirectory and unregister a removed one.
-    Requests are served on their own threads, so a slow rebuild here never blocks another namespace.
+    Requests are served on other threads, so a slow rebuild here never blocks another namespace.
     """
 
     def __init__(self, vaults_root, index_root=None, *, state_kwargs=None, log=None,
@@ -522,7 +538,7 @@ class Registry:
                 self._say(f"namespace: unregistered {name}")
 
     def tick(self):
-        """Called from the threaded server's service_actions() on the serve thread."""
+        """Called from the server's service_actions(), on its one tick thread: never twice at once."""
         for state in list(self.namespaces.values()):
             if state.watcher is not None:
                 state.watcher.tick()
@@ -595,443 +611,713 @@ def extra_hosts(env) -> tuple:
     return tuple(part.strip().lower() for part in env.get(ALLOWED_HOSTS_ENV, "").split(",") if part.strip())
 
 
-def make_server(state: ServiceState | None = None, *, host: str = HOST, port: int = 8000,
-                allowed_hosts=(), registry: "Registry | None" = None) -> HTTPServer:
-    """Single mode (registry is None): exactly as before — one ServiceState, a plain HTTPServer
-    whose one thread serves and ticks the watcher/scheduler. Multi mode (registry given): a
-    threaded server routing /v/<ns>/... to per-namespace states; the same handler bodies serve
-    both, so a single-vault route and its /v/<ns>/ twin behave identically."""
-    local_hosts = LOCAL_HOSTS | {host.lower()} | {name.lower() for name in allowed_hosts}
+class Refusal(Exception):
+    """An answer that ends the request: a status and the message of its {"error": ...} body."""
 
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "SourceHTTP/0.1"
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = int(status)
+        self.message = message
 
-        def _refused(self) -> bool:
-            """Answer 403 to a request that a web page could have sent, and say so.
 
-            The service has no authentication and listens on this machine only. A page in the
-            operator's browser can still reach it: by pointing its own host name at 127.0.0.1
-            (DNS rebinding) it becomes same-origin, reads /assets and /health and posts notes
-            to /ingest, which can make an asset due and so make Source propose a scan. Such a
-            request carries the page's host name, so every route refuses a Host that is not
-            this machine's. A request without a Host header is not from a browser."""
-            header = self.headers.get("Host")
-            if header is None or host_name(header) in local_hosts:
-                return False
-            self.close_connection = True         # a body that was sent with it is not read
-            self._error(HTTPStatus.FORBIDDEN, f"this service answers on this machine only; the Host header "
-                        f"names another host (see {ALLOWED_HOSTS_ENV})")
-            return True
+def json_response(status: int, payload: dict) -> Response:
+    # json.dumps, not JSONResponse: ASCII-escaped, NaN allowed, exactly "application/json"
+    return body_response(status, json.dumps(payload).encode())
 
-        def _cross_origin(self) -> bool:
-            """Answer 403 to a request a browser marks as coming from a page. Browsers label such
-            requests; curl and other local clients do not."""
-            fetch_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-            if self.headers.get("Origin") is None and fetch_site in {"", "none", "same-origin"}:
-                return False
-            self.close_connection = True
-            self._error(HTTPStatus.FORBIDDEN, "cross-origin requests are not allowed")
-            return True
 
-        def setup(self):
-            # Nothing else runs while this thread waits for a client: no other request and no
-            # --watch check. So a connection gets less time to send its request line and
-            # headers than a request that has started gets to send its body.
-            self.timeout = min(IDLE_CONNECTION_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS)
-            super().setup()
+def body_response(status: int, body: bytes) -> Response:
+    return Response(content=body, status_code=int(status), media_type="application/json")
 
-        def parse_request(self):
-            ok = super().parse_request()
-            self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
-            return ok
 
-        def log_message(self, format, *args):
-            return
+def error_response(status: int, message: str) -> Response:
+    return json_response(status, {"error": message})
 
-        @property
-        def state(self) -> ServiceState:
-            return self.server.source_state
 
-        @property
-        def registry(self):
-            return getattr(self.server, "registry", None)
+def split_namespace(path: str):
+    """"/v/<ns>/<tail>" -> ("<ns>", "/<tail>"). tail is "/" for "/v/<ns>"."""
+    segments = path.split("/")          # ["", "v", ns, ...tail]
+    name = segments[2] if len(segments) > 2 else ""
+    tail = "/" + "/".join(segments[3:])
+    return name, tail
 
-        def _send_json(self, status: int, payload: dict):
-            self._send_body(status, json.dumps(payload).encode())
 
-        def _send_body(self, status: int, body: bytes):
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+def check_same_origin(request: Request) -> None:
+    """Refuse (403) a request a browser marks as coming from a page. Browsers label such
+    requests; curl and other local clients do not. The body that came with it is not read."""
+    fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if _first_header(request.scope, b"origin") is None and fetch_site in {"", "none", "same-origin"}:
+        return
+    raise Refusal(HTTPStatus.FORBIDDEN, "cross-origin requests are not allowed")
 
-        def _error(self, status: int, message: str):
-            self._send_json(status, {"error": message})
 
-        def _json_media_type(self) -> str:
-            return self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+def _first_header(scope, name: bytes):
+    for key, value in scope["headers"]:
+        if key == name:
+            return value.decode("latin-1")
+    return None
 
-        def _read_body(self, *, missing_length_is_empty: bool = False) -> bytes:
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is None and missing_length_is_empty:
-                return b""
-            if raw_len is not None:
-                try:
-                    content_length = int(raw_len)
-                except ValueError:
-                    raise ValueError("invalid Content-Length")
-                if content_length > MAX_BODY_BYTES:
-                    remaining = content_length
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                    raise OverflowError("request body too large")
-                return self.rfile.read(max(content_length, 0))
-            raw = self.rfile.read(MAX_BODY_BYTES + 1)
-            if len(raw) > MAX_BODY_BYTES:
-                raise OverflowError("request body too large")
-            return raw
 
-        def _read_json(self):
-            raw = self._read_body()
-            try:
-                data = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError("malformed JSON") from exc
-            if not isinstance(data, dict):
-                raise ValueError("JSON body must be an object")
-            return data
+async def read_body(request: Request, *, missing_length_is_empty: bool = False) -> bytes:
+    """The request body, read on the event loop with a limit on its size and on every wait."""
+    raw_len = _first_header(request.scope, b"content-length")
+    if raw_len is None and missing_length_is_empty:
+        return b""
+    declared = None
+    if raw_len is not None:
+        try:
+            declared = int(raw_len)
+        except ValueError:
+            raise Refusal(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+    too_large = declared is not None and declared > MAX_BODY_BYTES
+    chunks, size = [], 0
+    while True:
+        try:
+            message = await asyncio.wait_for(request.receive(), REQUEST_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            raise Refusal(HTTPStatus.REQUEST_TIMEOUT, "timed out reading the request body")
+        if message["type"] != "http.request":       # http.disconnect: what was sent is all there is
+            break
+        data = message.get("body", b"")
+        size += len(data)
+        if size > MAX_BODY_BYTES:
+            too_large = True
+        if too_large:
+            chunks = []                             # drained, not kept
+        else:
+            chunks.append(data)
+        if not message.get("more_body", False):
+            break
+    if too_large:
+        raise Refusal(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request body too large")
+    return b"".join(chunks)
 
-        def _require_ready(self, state: ServiceState) -> bool:
-            if state.ready:
-                return True
-            self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
-            return False
 
-        def _health_payload(self, state: ServiceState) -> dict:
-            payload = state.status_payload()
-            payload["assets"] = state.assets_summary()
-            payload["scheduler"] = state.scheduler.health()
-            return payload
+async def read_json(request: Request) -> dict:
+    raw = await read_body(request)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Refusal(HTTPStatus.BAD_REQUEST, "malformed JSON") from exc
+    except ValueError as exc:       # not a decode error: an integer of more digits than int() takes
+        raise Refusal(HTTPStatus.BAD_REQUEST, str(exc)) from None
+    if not isinstance(data, dict):
+        raise Refusal(HTTPStatus.BAD_REQUEST, "JSON body must be an object")
+    return data
 
-        def _split_namespace(self, path: str):
-            """"/v/<ns>/<tail>" -> ("<ns>", "/<tail>"). tail is "/" for "/v/<ns>"."""
-            segments = path.split("/")          # ["", "v", ns, ...tail]
-            name = segments[2] if len(segments) > 2 else ""
-            tail = "/" + "/".join(segments[3:])
-            return name, tail
 
-        def do_GET(self):
-            if self._refused():
-                return
-            parsed = urlparse(self.path)
-            registry = self.registry
-            if registry is None:
-                if not self._get_route(self.state, parsed):
-                    self._error(HTTPStatus.NOT_FOUND, "not found")
-                return
-            path = parsed.path
-            if path == "/health":
-                self._send_json(HTTPStatus.OK, registry.health())
-                return
-            if path in ("/v", "/v/"):
-                self._send_json(HTTPStatus.OK, {"namespaces": registry.listing()})
-                return
-            if path.startswith("/v/"):
-                name, tail = self._split_namespace(path)
-                state = registry.get(name)
-                if state is None:
-                    self._error(HTTPStatus.NOT_FOUND, "no such namespace")
-                    return
-                if not self._get_route(state, parsed._replace(path=tail)):
-                    self._error(HTTPStatus.NOT_FOUND, "not found")
-                return
-            if path in NAMESPACE_ROUTES or path.startswith("/assets/"):
-                self._error(HTTPStatus.BAD_REQUEST, "multi-vault mode: use /v/<namespace>/… instead")
-                return
-            self._error(HTTPStatus.NOT_FOUND, "not found")
+def health_payload(state: ServiceState) -> dict:
+    payload = state.status_payload()
+    payload["assets"] = state.assets_summary()
+    payload["scheduler"] = state.scheduler.health()
+    return payload
 
-        def _get_route(self, state: ServiceState, parsed) -> bool:
-            """A GET on one namespace's state. Shared by the single-vault routes and /v/<ns>/....
-            Returns True when the route matched (and a response was sent)."""
-            path = parsed.path
-            if path == "/health":
-                self._send_json(HTTPStatus.OK, self._health_payload(state))
-                return True
-            if path == "/assets" or path.startswith("/assets/"):
-                # needs the vault and the state file, not the index: no _require_ready()
-                self._handle_assets(state, path)
-                return True
-            if path == "/list":
-                index = state.acquire_index()
-                try:
-                    if index is None:
-                        self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
-                        return True
-                    payload = state.status_payload()
-                    payload["notes"] = index.list_notes()
-                finally:
-                    state.release_index()
-                self._send_json(HTTPStatus.OK, payload)
-                return True
-            if path == "/search":
-                if not self._require_ready(state):
-                    return True
-                self._handle_search(state, parsed.query)
-                return True
-            return False
 
-        def _handle_assets(self, state: ServiceState, path: str):
-            slug = None if path == "/assets" else path[len("/assets/"):]
-            # the slug is only ever compared with the assets that were loaded, never made a path
-            if slug is not None and not A.valid_slug(slug):
-                self._error(HTTPStatus.BAD_REQUEST, "invalid asset slug")
-                return
-            report = state.refresh_assets()
-            if report is None:
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "assessment failed")
-                return
-            if slug is None:
-                payload = {"instance": state.instance, **A.listing(report)}
-            else:
-                entry = A.find_entry(report, slug)
-                if entry is None:
-                    self._error(HTTPStatus.NOT_FOUND, "no such asset")
-                    return
-                payload = {"instance": state.instance, "generated_at": report["generated_at"], **entry}
-            try:
-                body = json.dumps(payload, allow_nan=False).encode()
-            except ValueError:
-                # a number that JSON cannot hold (Infinity, NaN) must not go out as a 200
-                state.assets.say("assets: assessment failed: the report holds a number that is not finite")
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "assessment failed")
-                return
-            self._send_body(HTTPStatus.OK, body)
+def answer_health(state: ServiceState) -> Response:
+    return json_response(HTTPStatus.OK, health_payload(state))
 
-        def _handle_search(self, state: ServiceState, query_string: str):
-            params = parse_qs(query_string, keep_blank_values=True)
-            query = (params.get("q", [""])[0] or "").strip()
-            if not query:
-                self._error(HTTPStatus.BAD_REQUEST, "q is required")
-                return
 
-            raw_k = params.get("k", [None])[0]
-            if raw_k in (None, ""):
-                k = 3
-            else:
-                try:
-                    k = int(raw_k)
-                except ValueError:
-                    self._error(HTTPStatus.BAD_REQUEST, "k must be an integer")
-                    return
-                k = max(1, min(k, 20))
+def answer_list(state: ServiceState) -> Response:
+    index = state.acquire_index()
+    try:
+        if index is None:
+            return error_response(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+        payload = state.status_payload()
+        payload["notes"] = index.list_notes()
+    finally:
+        state.release_index()
+    return json_response(HTTPStatus.OK, payload)
 
-            mode = (params.get("mode", ["hybrid"])[0] or "hybrid").strip()
-            if mode not in ALLOWED_MODES:
-                self._error(HTTPStatus.BAD_REQUEST, "mode must be hybrid, vector, or keyword")
-                return
 
-            path_filter = params.get("path", [None])[0]
-            tags = []
-            for raw in params.get("tags", []):
-                tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
-            tags = tags or None
+def answer_assets(state: ServiceState, slug) -> Response:
+    # needs the vault and the state file, not the index: no readiness check.
+    # the slug is only ever compared with the assets that were loaded, never made a path
+    if slug is not None and not A.valid_slug(slug):
+        return error_response(HTTPStatus.BAD_REQUEST, "invalid asset slug")
+    report = state.refresh_assets()
+    if report is None:
+        return error_response(HTTPStatus.INTERNAL_SERVER_ERROR, "assessment failed")
+    if slug is None:
+        payload = {"instance": state.instance, **A.listing(report)}
+    else:
+        entry = A.find_entry(report, slug)
+        if entry is None:
+            return error_response(HTTPStatus.NOT_FOUND, "no such asset")
+        payload = {"instance": state.instance, "generated_at": report["generated_at"], **entry}
+    try:
+        body = json.dumps(payload, allow_nan=False).encode()
+    except ValueError:
+        # a number that JSON cannot hold (Infinity, NaN) must not go out as a 200
+        state.assets.say("assets: assessment failed: the report holds a number that is not finite")
+        return error_response(HTTPStatus.INTERNAL_SERVER_ERROR, "assessment failed")
+    return body_response(HTTPStatus.OK, body)
 
-            # Hold a reader reference across the whole query: a concurrent rebuild may swap the
-            # index, but the old one is kept open until this read finishes (deferred close), so a
-            # search returns a coherent old-index or post-swap result, never a half-closed one.
-            index = state.acquire_index()
-            try:
-                if index is None:
-                    self._error(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
-                    return
-                hits = index.search(query, k, mode, path_filter, rerank=True, tags=tags)
-            finally:
-                state.release_index()
-            results = []
-            for rank, hit in enumerate(hits, 1):
-                item = {"rank": rank, **hit, "display": R.format_search_hit(hit, rank)}
-                results.append(item)
-            self._send_json(HTTPStatus.OK, {"results": results, "display": R.format_search_hits(results)})
 
-        def do_POST(self):
-            if self._refused():
-                return
-            parsed = urlparse(self.path)
-            registry = self.registry
-            try:
-                if registry is None:
-                    if not self._post_route(self.state, parsed):
-                        self._error(HTTPStatus.NOT_FOUND, "not found")
-                    return
-                path = parsed.path
-                if path in ("/v", "/v/"):
-                    self._handle_create(registry)
-                    return
-                if path.startswith("/v/"):
-                    name, tail = self._split_namespace(path)
-                    state = registry.get(name)
-                    if state is None:
-                        self._error(HTTPStatus.NOT_FOUND, "no such namespace")
-                        return
-                    if not self._post_route(state, parsed._replace(path=tail)):
-                        self._error(HTTPStatus.NOT_FOUND, "not found")
-                    return
-                if path in NAMESPACE_ROUTES:
-                    self._error(HTTPStatus.BAD_REQUEST, "multi-vault mode: use /v/<namespace>/… instead")
-                    return
-                self._error(HTTPStatus.NOT_FOUND, "not found")
-            except TimeoutError:
-                # e.g. a Content-Length larger than the body that was sent
-                self.close_connection = True
-                try:
-                    self._error(HTTPStatus.REQUEST_TIMEOUT, "timed out reading the request body")
-                except OSError:
-                    pass
+def answer_search(state: ServiceState, query_string: str) -> Response:
+    if not state.ready:
+        return error_response(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+    params = parse_qs(query_string, keep_blank_values=True)
+    query = (params.get("q", [""])[0] or "").strip()
+    if not query:
+        return error_response(HTTPStatus.BAD_REQUEST, "q is required")
+    raw_k = params.get("k", [None])[0]
+    if raw_k in (None, ""):
+        k = 3
+    else:
+        try:
+            k = int(raw_k)
+        except ValueError:
+            return error_response(HTTPStatus.BAD_REQUEST, "k must be an integer")
+        k = max(1, min(k, 20))
+    mode = (params.get("mode", ["hybrid"])[0] or "hybrid").strip()
+    if mode not in ALLOWED_MODES:
+        return error_response(HTTPStatus.BAD_REQUEST, "mode must be hybrid, vector, or keyword")
+    path_filter = params.get("path", [None])[0]
+    tags = []
+    for raw in params.get("tags", []):
+        tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
+    tags = tags or None
+    # Hold a reader reference across the whole query: a concurrent rebuild may swap the
+    # index, but the old one is kept open until this read finishes (deferred close), so a
+    # search returns a coherent old-index or post-swap result, never a half-closed one.
+    index = state.acquire_index()
+    try:
+        if index is None:
+            return error_response(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
+        hits = index.search(query, k, mode, path_filter, rerank=True, tags=tags)
+    finally:
+        state.release_index()
+    results = []
+    for rank, hit in enumerate(hits, 1):
+        results.append({"rank": rank, **hit, "display": R.format_search_hit(hit, rank)})
+    return json_response(HTTPStatus.OK, {"results": results, "display": R.format_search_hits(results)})
 
-        def _post_route(self, state: ServiceState, parsed) -> bool:
-            """A POST on one namespace's state. Shared by the single-vault routes and /v/<ns>/....
-            Returns True when the route matched (and a response was sent)."""
-            path = parsed.path
-            if path == "/ingest":
-                self._handle_ingest(state)
-                return True
-            if path == "/reindex":
-                self._handle_reindex(state)
-                return True
-            return False
 
-        def _handle_create(self, registry):
-            # Same cross-origin guard as /ingest and /reindex: creating a namespace is a write.
-            if self._cross_origin():
-                return
-            try:
-                payload = self._read_json()
-            except OverflowError as exc:
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-                return
-            except ValueError as exc:
-                self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-            name = payload.get("name")
-            if not A.valid_slug(name):
-                self._error(HTTPStatus.BAD_REQUEST,
-                            "name must be a slug: lowercase letters, digits, '.', '_', '-', "
-                            "starting with a letter or digit, at most 80 characters")
-                return
-            if registry.create(name) == "exists":
-                self._error(HTTPStatus.CONFLICT, "namespace already exists")
-                return
-            self._send_json(HTTPStatus.CREATED, {"created": True, **registry.entry(name)})
+def rebuild(state: ServiceState, before=None):
+    """Run `before` (writes), then rebuild + reload. Returns the build meta, or raises the
+    Refusal to answer with. source_rag.build() raises SystemExit, which must never leave this
+    function: on a worker thread it would be taken for a crash, on the event loop it would
+    stop the whole server."""
+    try:
+        if before is not None:
+            before()
+        return state.rebuild_and_reload()
+    except SystemExit as exc:
+        if not state.vault.is_dir():
+            raise Refusal(HTTPStatus.CONFLICT, "vault is not a directory") from None
+        if not state.has_indexable_files():
+            message = exc.code if isinstance(exc.code, str) and exc.code else "vault has no indexable files"
+            raise Refusal(HTTPStatus.CONFLICT, message) from None
+        raise Refusal(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed") from None
+    except Exception:
+        raise Refusal(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed") from None
 
-        def _rebuild(self, state: ServiceState, before=None):
-            """Run `before` (writes), then rebuild + reload. Returns the build meta, or None
-            after sending the error response. source_rag.build() raises SystemExit, which
-            would otherwise stop the whole server."""
-            try:
-                if before is not None:
-                    before()
-                return state.rebuild_and_reload()
-            except SystemExit as exc:
-                if not state.vault.is_dir():
-                    self._error(HTTPStatus.CONFLICT, "vault is not a directory")
-                elif not state.has_indexable_files():
-                    message = exc.code if isinstance(exc.code, str) and exc.code else "vault has no indexable files"
-                    self._error(HTTPStatus.CONFLICT, message)
-                else:
-                    self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed")
-            except Exception:
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "rebuild failed")
-            return None
 
-        def _handle_ingest(self, state: ServiceState):
-            # A page cannot post JSON across origins without a preflight, which is not answered
-            # here; this is the same rule as /reindex, for a note can make Source propose a scan.
-            if self._cross_origin():
-                return
-            if self._json_media_type() not in INGEST_MEDIA_TYPES:
-                self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                            "Content-Type must be application/json or application/sarif+json")
-                return
-            try:
-                payload = self._read_json()
-            except OverflowError as exc:
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-                return
-            except ValueError as exc:
-                self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
+def answer_ingest(state: ServiceState, payload: dict) -> Response:
+    try:
+        fmt, notes = parse_ingest_payload(payload)
+        validated = validate_notes(notes, state.vault)
+    except ValueError as exc:
+        return error_response(HTTPStatus.BAD_REQUEST, str(exc))
 
-            try:
-                fmt, notes = parse_ingest_payload(payload)
-                validated = validate_notes(notes, state.vault)
-            except ValueError as exc:
-                self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
+    def write_notes():
+        for note_path, note in validated:
+            write_note_file(note_path, render_markdown(note).encode("utf-8"))
 
-            def write_notes():
-                for note_path, note in validated:
-                    write_note_file(note_path, render_markdown(note).encode("utf-8"))
+    meta = rebuild(state, write_notes)
+    response = state.status_payload()
+    response.update({"ingested": len(validated), "format": fmt, "meta": meta})
+    return json_response(HTTPStatus.OK, response)
 
-            meta = self._rebuild(state, write_notes)
-            if meta is None:
-                return
-            response = state.status_payload()
-            response.update({"ingested": len(validated), "format": fmt, "meta": meta})
-            self._send_json(HTTPStatus.OK, response)
 
-        def _handle_reindex(self, state: ServiceState):
-            # A body-less POST is a CORS "simple request", so any web page could fire it at
-            # 127.0.0.1.
-            if self._cross_origin():
-                return
-            try:
-                self._read_body(missing_length_is_empty=True)
-            except OverflowError as exc:
-                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
-                return
-            except ValueError as exc:
-                self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-            meta = self._rebuild(state)
-            if meta is None:
-                return
-            response = state.status_payload()
-            response["meta"] = meta
-            self._send_json(HTTPStatus.OK, response)
+def answer_reindex(state: ServiceState) -> Response:
+    meta = rebuild(state)
+    response = state.status_payload()
+    response["meta"] = meta
+    return json_response(HTTPStatus.OK, response)
 
-    class Server(HTTPServer):
-        def service_actions(self):
-            # serve_forever() calls this on the serving thread after every poll and request.
-            watcher = self.source_state.watcher
-            if watcher is not None:
-                watcher.tick()
-            # every SMITH_SCHEDULER_INTERVAL: re-assess, so that time alone can make an asset
-            # due, and let the worker thread run a cycle. No network call is made here.
-            self.source_state.scheduler.tick(self.source_state.refresh_assets)
 
-    class MultiServer(ThreadingHTTPServer):
-        # Multi mode: each request on its own thread, so a slow request or a rebuild in one
-        # namespace does not block another. service_actions() still runs on the serve thread
-        # between polls, ticking every namespace's watcher and auto-discovery.
-        daemon_threads = True
+def answer_create(registry: "Registry", payload: dict) -> Response:
+    name = payload.get("name")
+    if not A.valid_slug(name):
+        return error_response(HTTPStatus.BAD_REQUEST,
+                              "name must be a slug: lowercase letters, digits, '.', '_', '-', "
+                              "starting with a letter or digit, at most 80 characters")
+    if registry.create(name) == "exists":
+        return error_response(HTTPStatus.CONFLICT, "namespace already exists")
+    return json_response(HTTPStatus.CREATED, {"created": True, **registry.entry(name)})
 
-        def service_actions(self):
+
+def _contained(fn, *args):
+    """Run fn on a worker thread. A SystemExit must not reach the event loop: it would stop it."""
+    try:
+        return fn(*args)
+    except SystemExit as exc:
+        raise RuntimeError(f"SystemExit({exc.code!r}) in a request handler") from None
+
+
+class Background:
+    """The threads behind the app: where the blocking work of a request runs, and the periodic
+    service_actions() that used to run in HTTPServer.serve_forever().
+
+    Single mode: ONE worker thread runs every request body and every tick, in arrival order, so
+    requests wait while a rebuild runs and nothing overlaps (as with the one-thread HTTPServer).
+    Multi mode: requests run on a pool; registry.tick() runs on one thread of its own. Two
+    things keep one namespace from taking the whole pool while its build lock is held (a GET
+    /v/<ns>/assets waits for a rebuild, and any web page can send those): the answers that
+    need no namespace's time (root /health, GET /v, the namespace lookup) have a few threads
+    of their own, and no more than NAMESPACE_WAITING_THREADS requests of one namespace wait
+    for its build lock on a thread; the rest wait on the event loop, which costs no thread."""
+
+    def __init__(self, state, registry):
+        self.state = state
+        self.registry = registry
+        self.poll_interval = 0.5
+        self._requests = None
+        self._ticks = None
+        self._light = None
+        self._slots = weakref.WeakKeyDictionary()   # ServiceState -> asyncio.Semaphore
+        self._task = None
+        self._kick = None
+        self._stopping = False
+        self.failure = None         # what a tick raised
+        self.on_failure = None      # set by SourceServer: stop serving
+
+    def service_actions(self):
+        if self.registry is not None:
             self.registry.tick()
+            return
+        watcher = self.state.watcher
+        if watcher is not None:
+            watcher.tick()
+        self.state.scheduler.tick(self.state.refresh_assets)
 
-    if registry is not None:
-        server = MultiServer((host, port), Handler)
-        server.source_state = None
-        server.registry = registry
-        return server
+    def _tick(self):
+        try:
+            self.service_actions()
+        except BaseException as exc:    # as with http.server: a tick that raises ends serve_forever()
+            self._stopping = True
+            self.failure = exc
+            if self.on_failure is not None:
+                self.on_failure()
+            else:
+                traceback.print_exc()
 
-    server = Server((host, port), Handler)
-    server.source_state = state
-    server.registry = None
-    return server
+    async def start(self):
+        self._stopping = False
+        self.failure = None
+        self._kick = asyncio.Event()
+        if self.registry is None:
+            self._requests = self._ticks = ThreadPoolExecutor(1, thread_name_prefix="source-http")
+        else:
+            self._requests = ThreadPoolExecutor(MULTI_REQUEST_THREADS, thread_name_prefix="source-http")
+            self._ticks = ThreadPoolExecutor(1, thread_name_prefix="source-http-tick")
+            self._light = ThreadPoolExecutor(MULTI_LIGHT_THREADS, thread_name_prefix="source-http-light")
+        self._slots = weakref.WeakKeyDictionary()   # semaphores belong to the loop that runs now
+        self._task = asyncio.create_task(self._tick_forever())
+
+    async def _tick_forever(self):
+        loop = asyncio.get_running_loop()
+        while not self._stopping:
+            self._kick.clear()
+            await loop.run_in_executor(self._ticks, self._tick)
+            if self._stopping:
+                break
+            try:
+                await asyncio.wait_for(self._kick.wait(), self.poll_interval)
+            except asyncio.TimeoutError:
+                pass
+
+    async def stop(self):
+        self._stopping = True
+        if self._kick is not None:
+            self._kick.set()
+        if self._task is not None:
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        self.close()
+
+    def close(self):
+        self._stopping = True
+        for pool in {self._requests, self._ticks, self._light} - {None}:
+            pool.shutdown(wait=True)
+        self._requests = self._ticks = self._light = None
+
+    async def run(self, fn, *args):
+        return await self._run_on(self._requests, fn, *args)
+
+    async def run_light(self, fn, *args):
+        """For work that waits for no build lock. Multi mode: on threads of its own, so it is
+        answered while every request thread is busy. Single mode: the one worker, as run()."""
+        return await self._run_on(self._light or self._requests, fn, *args)
+
+    async def run_waiting(self, request, fn, state, *args):
+        """fn(state, *args), for work that waits for state's build lock. Multi mode: at most
+        NAMESPACE_WAITING_THREADS such calls per namespace hold a thread at once."""
+        if self.registry is None or self._requests is None:
+            return await self.run(fn, state, *args)
+        slot = self._slots.get(state)
+        if slot is None:
+            slot = self._slots[state] = asyncio.Semaphore(NAMESPACE_WAITING_THREADS)
+        async with slot:
+            # a read nobody waits for any more is not run; a write is, as it always was
+            if request.method == "GET" and await request.is_disconnected():
+                raise Refusal(HTTPStatus.SERVICE_UNAVAILABLE, "the client has gone")
+            return await self.run(fn, state, *args)
+
+    async def _run_on(self, pool, fn, *args):
+        if pool is None:                    # app used without its lifespan
+            return await run_in_threadpool(_contained, fn, *args)
+        return await asyncio.get_running_loop().run_in_executor(pool, _contained, fn, *args)
+
+    def request_done(self):
+        if self._kick is not None:
+            self._kick.set()                # stdlib ran service_actions() after every request
+
+
+class Gate:
+    """Outermost ASGI layer; what BaseHTTPRequestHandler did before any route ran: only GET and
+    POST exist, the Host header must name this machine, and routing sees the raw request path."""
+
+    def __init__(self, app, *, local_hosts, background):
+        self.app = app
+        self.local_hosts = local_hosts
+        self.background = background
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)        # lifespan
+            return
+        try:
+            response = self.refusal(scope)
+            if response is not None:
+                await response(scope, receive, send)
+                return
+            target = scope.get("raw_path", scope["path"].encode()).decode("latin-1")
+            if scope["query_string"]:
+                target += "?" + scope["query_string"].decode("latin-1")
+            if target.startswith("//"):                 # http.server did this (gh-87389): without
+                target = "/" + target.lstrip("/")       # it urlparse() reads "//x/..." as a host
+            try:
+                parsed = urlparse(target)               # what do_GET/do_POST routed on
+            except ValueError:                          # "http://[/health": not a URL at all
+                await error_response(HTTPStatus.BAD_REQUEST, "bad request")(scope, receive, send)
+                return
+            scope = dict(scope, path=parsed.path, query_string=parsed.query.encode("latin-1"))
+            await self.app(scope, receive, send)
+        finally:
+            self.background.request_done()
+
+    def refusal(self, scope):
+        """The answer to a request that goes no further, or None.
+
+        501 for anything but GET and POST: no OPTIONS, so no CORS preflight ever succeeds.
+
+        403 for a request that a web page could have sent. The service has no authentication
+        and listens on this machine only. A page in the operator's browser can still reach it:
+        by pointing its own host name at 127.0.0.1 (DNS rebinding) it becomes same-origin,
+        reads /assets and /health and posts notes to /ingest, which can make an asset due and
+        so make Source propose a scan. Such a request carries the page's host name, so every
+        route refuses a Host that is not this machine's. A request without a Host header is
+        not from a browser."""
+        method = scope["method"]
+        if method not in ("GET", "POST"):
+            if method == "HEAD":
+                return Response(status_code=HTTPStatus.NOT_IMPLEMENTED, media_type="application/json")
+            return error_response(HTTPStatus.NOT_IMPLEMENTED, f"Unsupported method ({method!r})")
+        header = _first_header(scope, b"host")
+        if header is None or host_name(header) in self.local_hosts:
+            return None
+        return error_response(HTTPStatus.FORBIDDEN, f"this service answers on this machine only; the Host header "
+                              f"names another host (see {ALLOWED_HOSTS_ENV})")
+
+
+def create_app(state: ServiceState | None = None, *, registry: "Registry | None" = None,
+               host: str = HOST, allowed_hosts=()) -> FastAPI:
+    """The FastAPI application for one ServiceState (single mode) or one Registry (multi mode)."""
+    local_hosts = LOCAL_HOSTS | {host.lower()} | {name.lower() for name in allowed_hosts}
+    background = Background(state, registry)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        await background.start()
+        try:
+            yield
+        finally:
+            await background.stop()
+
+    app = FastAPI(title="Source", docs_url=None, redoc_url=None, openapi_url=None,
+                  redirect_slashes=False, lifespan=lifespan)
+    app.state.background = background
+    app.add_middleware(Gate, local_hosts=local_hosts, background=background)
+    run, run_light, run_waiting = background.run, background.run_light, background.run_waiting
+
+    def not_found(request, exc):
+        return error_response(HTTPStatus.NOT_FOUND, "not found")
+
+    app.add_exception_handler(404, not_found)
+    app.add_exception_handler(405, not_found)       # a known path with the wrong method: as before
+    app.add_exception_handler(Refusal, lambda request, exc: error_response(exc.status, exc.message))
+    app.add_exception_handler(Exception, lambda request, exc: error_response(
+        HTTPStatus.INTERNAL_SERVER_ERROR, "internal error"))
+
+    # ---- the routes of one vault; mounted at / (single) or /v/{namespace} (multi)
+    if registry is None:
+        async def vault() -> ServiceState:
+            return state
+    else:
+        async def vault(namespace: str) -> ServiceState:
+            found = await background.run_light(registry.get, namespace)   # Registry._lock: not on the loop
+            if found is None:
+                raise Refusal(HTTPStatus.NOT_FOUND, "no such namespace")
+            return found
+
+    routes = APIRouter()
+
+    @routes.get("/health")
+    async def health(state: ServiceState = Depends(vault)):
+        return await run(answer_health, state)
+
+    @routes.get("/list")
+    async def list_notes(state: ServiceState = Depends(vault)):
+        return await run(answer_list, state)
+
+    @routes.get("/search")
+    async def search(request: Request, state: ServiceState = Depends(vault)):
+        return await run(answer_search, state, request.scope["query_string"].decode("latin-1"))
+
+    @routes.get("/assets")
+    async def assets(request: Request, state: ServiceState = Depends(vault)):
+        return await run_waiting(request, answer_assets, state, None)
+
+    @routes.get("/assets/{slug:path}")
+    async def asset(request: Request, slug: str, state: ServiceState = Depends(vault)):
+        return await run_waiting(request, answer_assets, state, slug)
+
+    @routes.post("/ingest")
+    async def ingest(request: Request, state: ServiceState = Depends(vault)):
+        # A page cannot post JSON across origins without a preflight, which is not answered
+        # here; this is the same rule as /reindex, for a note can make Source propose a scan.
+        check_same_origin(request)
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type not in INGEST_MEDIA_TYPES:
+            raise Refusal(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                          "Content-Type must be application/json or application/sarif+json")
+        payload = await read_json(request)
+        return await run_waiting(request, answer_ingest, state, payload)
+
+    @routes.post("/reindex")
+    async def reindex(request: Request, state: ServiceState = Depends(vault)):
+        # A body-less POST is a CORS "simple request", so any web page could fire it at
+        # 127.0.0.1.
+        check_same_origin(request)
+        await read_body(request, missing_length_is_empty=True)
+        return await run_waiting(request, answer_reindex, state)
+
+    if registry is None:
+        app.include_router(routes)
+        return app
+
+    # ---- multi mode
+    @app.get("/health")
+    async def registry_health():
+        return await run_light(lambda: json_response(HTTPStatus.OK, registry.health()))
+
+    @app.get("/v")
+    @app.get("/v/")
+    async def namespaces():
+        return await run_light(lambda: json_response(HTTPStatus.OK, {"namespaces": registry.listing()}))
+
+    @app.post("/v")
+    @app.post("/v/")
+    async def create_namespace(request: Request):
+        # Same cross-origin guard as /ingest and /reindex: creating a namespace is a write.
+        check_same_origin(request)
+        payload = await read_json(request)
+        return await run(answer_create, registry, payload)
+
+    app.include_router(routes, prefix="/v/{namespace}")
+
+    @app.api_route("/v/{rest:path}", methods=["GET", "POST"])
+    async def unknown_in_namespace(request: Request):
+        name, _tail = split_namespace(request.scope["path"])
+        if await run_light(registry.get, name) is None:
+            raise Refusal(HTTPStatus.NOT_FOUND, "no such namespace")
+        raise Refusal(HTTPStatus.NOT_FOUND, "not found")
+
+    async def use_a_namespace():
+        raise Refusal(HTTPStatus.BAD_REQUEST, "multi-vault mode: use /v/<namespace>/… instead")
+
+    for route in sorted(NAMESPACE_ROUTES):
+        app.add_api_route(route, use_a_namespace, methods=["GET", "POST"])
+    app.add_api_route("/assets/{rest:path}", use_a_namespace, methods=["GET"])
+    return app
+
+
+class SourceProtocol(H11Protocol):
+    """uvicorn's HTTP/1.1 protocol plus what the socket timeouts of http.server gave:
+    a connection that is silent before its request is complete is closed, a client that
+    half-closes still gets its answer, a request h11 refuses is answered in JSON, and a client
+    that does not read its answer is dropped."""
+
+    _idle = None
+
+    def _arm_idle(self):
+        if self._idle is not None:
+            self._idle.cancel()
+        delay = min(IDLE_CONNECTION_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS)   # read now: tests patch them
+        self._idle = self.loop.call_later(delay, self._idle_expired)
+
+    def _disarm_idle(self):
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+
+    def _idle_expired(self):
+        self._idle = None
+        if self.cycle is None and not self.transport.is_closing():
+            self.transport.close()                      # silently, as the socket timeout did
+
+    def connection_made(self, transport):
+        super().connection_made(transport)
+        self._arm_idle()
+
+    def data_received(self, data):
+        super().data_received(data)
+        if self.cycle is None and not self.transport.is_closing():
+            self._arm_idle()                            # per read, not a total deadline
+        else:
+            self._disarm_idle()
+
+    def connection_lost(self, exc):
+        self._disarm_idle()
+        super().connection_lost(exc)
+
+    def eof_received(self):
+        cycle = self.cycle
+        if cycle is None or cycle.response_complete:
+            return False                                # nothing in flight: close
+        if cycle.more_body:                             # a short body is all there is (rfile.read())
+            cycle.more_body = False
+            cycle.message_event.set()
+        return True                                     # keep the write side open for the answer
+
+    def send_400_response(self, msg):
+        reason = str(sys.exception() or "")
+        text = "invalid Content-Length" if "content-length" in reason.lower() else "bad request"
+        body = json.dumps({"error": text}).encode()
+        head = (f"HTTP/1.1 400 Bad Request\r\nServer: {SERVER_HEADER}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode("latin-1")
+        self.transport.write(head + body)
+        self.transport.close()
+
+    def shutdown(self):
+        super().shutdown()                              # finishes a request in flight
+        cycle = self.cycle
+        if (cycle is not None and not cycle.response_complete and cycle.more_body
+                and not self.transport.is_closing()):
+            # a request still being sent is not work in flight: a client that trickles its body
+            # would otherwise hold up SIGTERM, Ctrl-C and shutdown() for as long as it likes
+            self.transport.close()
+
+    def on_response_complete(self):
+        super().on_response_complete()
+        if self.transport.is_closing():                 # http.server bounded its writes the same way
+            self.loop.call_later(REQUEST_TIMEOUT_SECONDS, self.transport.abort)
+
+
+class SourceServer:
+    """What make_server() returns: the part of http.server.HTTPServer that callers use
+    (server_port, serve_forever, shutdown, server_close, service_actions), over uvicorn."""
+
+    def __init__(self, state, registry, *, host, port, allowed_hosts):
+        self.source_state = state
+        self.registry = registry
+        self.app = create_app(state, registry=registry, host=host, allowed_hosts=allowed_hosts)
+        self._background = self.app.state.background
+        self._lock = threading.Lock()
+        self._uvicorn = None
+        self._shutdown_request = False
+        self._is_shut_down = threading.Event()
+        # bound and listening from here on, as HTTPServer was: port 0 is resolved now, and a
+        # client that connects before serve_forever() runs waits in the backlog
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.socket.bind((host, port))
+            self.socket.listen(LISTEN_BACKLOG)
+        except BaseException:
+            self.socket.close()
+            raise
+        self.server_address = self.socket.getsockname()
+        self.server_port = self.server_address[1]
+
+    def service_actions(self):
+        self._background.service_actions()
+
+    def fileno(self):
+        return self.socket.fileno()
+
+    def serve_forever(self, poll_interval=0.5):
+        config = uvicorn.Config(
+            self.app, http=SourceProtocol, ws="none", loop="asyncio", lifespan="on",
+            log_config=None, log_level="error", access_log=False, server_header=False, proxy_headers=False,
+            headers=[("Server", SERVER_HEADER), ("Connection", "close")],
+            backlog=LISTEN_BACKLOG, timeout_graceful_shutdown=None,
+        )
+        self._background.poll_interval = poll_interval
+        with self._lock:
+            self._is_shut_down.clear()
+            server = self._uvicorn = uvicorn.Server(config)
+            server.should_exit = self._shutdown_request
+        self._background.on_failure = lambda: setattr(server, "should_exit", True)
+        try:
+            # uvicorn closes the sockets it is given, so it gets a duplicate; ours stays open
+            # until server_close(). The duplicate is closed here as well: an older uvicorn
+            # (0.31) leaves it open, and listening, when the stop request beats its startup.
+            listener = self.socket.dup()
+            try:
+                server.run(sockets=[listener])
+            finally:
+                listener.close()
+            failure, self._background.failure = self._background.failure, None
+            if failure is not None:
+                raise failure
+        finally:
+            self._background.close()
+            with self._lock:
+                self._uvicorn = None
+                self._shutdown_request = False
+            self._is_shut_down.set()
+
+    def shutdown(self):
+        """Stop serve_forever() and wait until it has returned. Call it from another thread."""
+        with self._lock:
+            self._shutdown_request = True
+            if self._uvicorn is not None:
+                self._uvicorn.should_exit = True
+        self._is_shut_down.wait()
+
+    def server_close(self):
+        self.socket.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.server_close()
+
+
+def make_server(state: ServiceState | None = None, *, host: str = HOST, port: int = 8000,
+                allowed_hosts=(), registry: "Registry | None" = None) -> SourceServer:
+    """The service, bound and listening on (host, port) but not yet serving.
+
+    Single mode (registry is None): one ServiceState; one worker thread runs every request and
+    every watcher/scheduler tick, one at a time. Multi mode (registry given): /v/<ns>/... routes
+    to per-namespace states on a pool of worker threads, and registry.tick() runs on a thread
+    of its own; the same routes serve both, so a single-vault route and its /v/<ns>/ twin
+    behave identically."""
+    return SourceServer(None if registry is not None else state, registry,
+                        host=host, port=port, allowed_hosts=allowed_hosts)
 
 
 def parse_ingest_payload(payload: dict) -> tuple[str, list]:
@@ -1464,7 +1750,7 @@ def main(argv=None):
     if a.watch:
         print(f"watching {state.vault} (every {a.interval}s)")
     try:
-        # the watcher runs between polls, so the poll must not be longer than its interval
+        # the watcher runs once per poll, so the poll must not be longer than its interval
         server.serve_forever(poll_interval=min(0.5, a.interval) if a.watch else 0.5)
     except KeyboardInterrupt:
         pass

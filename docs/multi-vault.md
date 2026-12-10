@@ -43,8 +43,9 @@ namespace. `--index-root DIR` overrides where per-namespace indexes live (defaul
 `<vaults-root>/.index`). `--interval` is the watch / auto-discovery cadence (at least 0.1s);
 `--vault`, `--db` and `--watch` are ignored in multi mode.
 
-The server is **threaded** in multi mode, so a slow request or a rebuild in one namespace does not
-block requests to another.
+In multi mode requests run on a pool of worker threads (up to 64 at once), so a slow request or a
+rebuild in one namespace does not block requests to another. Root `/health` and `GET /v` have a few
+threads of their own and answer even when all 64 are busy.
 
 ## Routes
 
@@ -78,7 +79,7 @@ Two ways, both without restarting:
    indexable files, so "create" cannot mean "build an empty index".
 2. **Auto-discovery** — a new valid subdirectory appearing under the vaults-root is registered by
    the watch loop within one `--interval`; a removed subdirectory is unregistered (and its state
-   closed). Discovery runs on the serve thread, between request handling.
+   closed). Discovery runs on the service's tick thread, apart from request handling.
 
 Each namespace keeps its **own** per-vault watcher, so a tick rebuilds only the namespace whose
 files changed — never the whole set.
@@ -97,12 +98,22 @@ namespace's index.)
 
 ## Concurrency model
 
-Multi mode uses a `ThreadingHTTPServer`, so each request runs on its own thread. Isolation and
-safety come from per-namespace locking plus an atomic index swap:
+Multi mode runs each request on a thread from a worker pool (at most 64 in progress; more wait their
+turn). Two limits keep one namespace from using up that pool while it rebuilds:
+
+- Root `/health`, `GET /v` and the lookup of a namespace's name run on 4 threads of their own.
+- The requests that wait for a namespace's `build_lock` (`/assets`, `/assets/<slug>`, `/ingest`,
+  `/reindex`) hold at most 4 pool threads per namespace. Further ones wait without a thread, and a
+  waiting `GET` whose client has gone is dropped instead of run. These requests run one at a time
+  under the lock anyway, so the limit costs no throughput.
+
+So root `/health` always answers, and other namespaces answer unless 16 or more namespaces are
+rebuilding with requests queued behind each. Isolation and safety come from per-namespace locking
+plus an atomic index swap:
 
 - **`build_lock`** (per namespace) is held for the whole write + build + index swap of
   `rebuild_and_reload`, and around `refresh_assets`. It serialises a namespace's two rebuild sources
-  — the watcher tick (serve thread) and `POST /v/<ns>/ingest`/`reindex` (request thread) — restoring
+  — the watcher tick (tick thread) and `POST /v/<ns>/ingest`/`reindex` (request thread) — restoring
   the single-writer-per-index invariant. Different namespaces hold different locks, so their
   rebuilds run in parallel.
 - **Search is never blocked by a rebuild.** A search takes a short `index_lock` only long enough to
@@ -118,9 +129,9 @@ safety come from per-namespace locking plus an atomic index swap:
   "SQLite objects created in a thread" errors. The asset state file is opened per transaction with
   `BEGIN IMMEDIATE` and a busy timeout, so a second writer waits rather than corrupts.
 
-**Single mode is unchanged.** It keeps the plain `HTTPServer` and its single-thread serve+watch
-loop. Both locks are uncontended there and the retired-index list is always empty at swap time, so
-the old index still closes immediately — byte-for-byte the same behaviour as before.
+**Single mode is serialised as before.** One worker thread runs every request and every watcher or
+scheduler tick, one at a time. Both locks are uncontended there and the retired-index list is always
+empty at swap time, so the old index still closes immediately.
 
 ## Security
 
@@ -158,7 +169,8 @@ This is a prototype. Known limits:
   inactive scheduler and no proposals are made. Only single mode proposes scans.
 - **Asset calls wait behind a rebuild.** `refresh_assets` shares the namespace's `build_lock`
   (AssetService is not thread-safe), so a `GET /v/<ns>/assets` issued while that namespace is
-  rebuilding waits for the rebuild to finish. Cross-namespace, it does not wait.
+  rebuilding waits for the rebuild to finish. Cross-namespace, it does not wait. At most 4 such
+  waiting requests per namespace hold a worker thread (see the concurrency model).
 - **Embedding / reranker model thread-safety** under concurrent same-namespace searches is not
   verified for the real fastembed models; cross-namespace isolation is the goal here, and the tests
   use injected fake embedders with no reranker.

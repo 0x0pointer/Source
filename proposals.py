@@ -28,9 +28,9 @@ Nothing a note says reaches any other field. The producer token is read from the
 to the configured host, and is never logged, stored or put in an error. Redirects are not
 followed.
 
-Threads: the HTTP service is single-threaded, so one worker thread (Proposer) makes every
-outbound call and is the only writer of the `proposals` table. The serving thread hands it an
-immutable Plan and reads an immutable View back; see Proposer.
+Threads: the HTTP service runs requests and ticks on one thread, so one worker thread (Proposer)
+makes every outbound call and is the only writer of the `proposals` table. The serving thread hands
+it an immutable Plan and reads an immutable View back; see Proposer.
 
 docs/assets.md, "Proposing scans to agent-smith", has the operator's side of this.
 """

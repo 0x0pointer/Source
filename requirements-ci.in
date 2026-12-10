@@ -1,6 +1,9 @@
-# Light test-only dependencies for CI (no fastembed/onnxruntime: tests use a fake embedder).
+# Light test-only dependencies for CI (no fastembed/onnxruntime: tests use a fake embedder), plus fastapi and
+# uvicorn, which the HTTP service tests import.
 # Regenerate the pinned file with:
 #   uv pip compile --universal --generate-hashes --python-version 3.11 requirements-ci.in -o requirements-ci.txt
 numpy
 pytest>=8
 pytest-cov>=5
+fastapi>=0.135.1   # serve_http.py
+uvicorn>=0.31.1    # serve_http.py

@@ -95,8 +95,8 @@ itself.
 
 ### Run multiple localhost instances for agent-smith
 
-Source can also expose one `{vault, db}` pair over a tiny stdlib-only HTTP server, so agent-smith can
-bind a different Source instance per engagement or environment.
+Source can also expose one `{vault, db}` pair over a small FastAPI service (served by uvicorn), so
+agent-smith can bind a different Source instance per engagement or environment.
 
 > **Local trust boundary only:** `serve_http.py` binds to `127.0.0.1` on purpose. Do not expose it on a
 > network interface; it has no authentication, `/ingest` can write notes into the selected vault, and
@@ -133,7 +133,8 @@ To host many engagements from **one** process instead of a port each, run with `
 each sub-directory of `DIR` becomes an isolated **namespace** with its own vault, index, change log
 and assets, served under `/v/<namespace>/…` (for example `/v/acme-prod/search`). agent-smith binds a
 namespace by pointing its `sources.yaml` URL at that path (`acme-prod -> http://127.0.0.1:7801/v/acme-prod`),
-so no agent-smith change is needed. Single-vault mode (`--vault`/`--db`) is byte-for-byte unchanged.
+so no agent-smith change is needed. Single-vault mode (`--vault`/`--db`) answers the same
+routes with the same JSON as before.
 See [docs/multi-vault.md](docs/multi-vault.md).
 
 Add `--watch` to let the instance index files that show up in its vault by themselves:
@@ -149,13 +150,12 @@ The vault folder is watched as a whole: every sub-folder the indexer reads, no s
 name or format. When a `.md`/`.txt` file is added, edited or deleted, the running service does the
 same incremental rebuild + in-place reload as `/reindex`, once the files have been unchanged for one
 interval (so a file that is still being written is not indexed half-way). At startup it also brings
-the index up to date, building it if the db does not exist yet. The check runs inside the server's
-own loop, between requests, so it never overlaps an `/ingest` or `/reindex` rebuild; like those, it
-makes requests wait while a rebuild runs. For the same reason a check waits for the request in
-progress: a client that connects and sends nothing holds the server, and the watcher, for 2 seconds,
-and one that stalls in the middle of a request body for up to 10. A failed rebuild (for example a
-dangling symlink or an unreadable file) is logged in one line on stderr, leaves the
-previous index in place, and is tried again when the vault changes: a file is added, edited or
+the index up to date, building it if the db does not exist yet. The check runs on the service's one
+worker thread, between requests, so it never overlaps an `/ingest` or `/reindex` rebuild; like those,
+it makes requests wait while a rebuild runs. A client that connects and sends nothing no longer holds
+anything up: it is dropped after 2 seconds, and one that stalls in the middle of a request body is
+answered 408 after 10. A failed rebuild (for example a dangling symlink or an unreadable file) is
+logged in one line on stderr, leaves the previous index in place, and is tried again when the vault changes: a file is added, edited or
 deleted, the symlink is removed or its target appears, or the permissions are fixed. One unreadable
 file fails the whole rebuild, so nothing new is indexed until it is fixed.
 
@@ -381,6 +381,9 @@ make install-dev        # adds pytest
 make test               # == .venv/bin/python -m pytest
 ```
 
+The HTTP tests start the real service, so they need fastapi and uvicorn; `make install-dev` installs
+them.
+
 `.github/workflows/ci.yml` runs the same tests on Python 3.11 and 3.12.
 
 ## Quality
@@ -427,7 +430,7 @@ source_rag.py        everything: chunking, embedding, SQLite index, hybrid searc
 build_index.py       builds index/source.sqlite (incremental; --full, --watch)
 query.py             terminal search (--mode, --path, --tag, --list)
 mcp_server.py        MCP server (stdio) for Claude Code / opencode
-serve_http.py        stdlib localhost HTTP service (/health, /list, /search, /ingest for SARIF or
+serve_http.py        FastAPI localhost HTTP service (/health, /list, /search, /ingest for SARIF or
                      free-form notes, /reindex, /assets; --watch reindexes vault changes by itself;
                      --vaults-root hosts many isolated namespaces at /v/<ns>/… from one instance)
 assets.py            asset assessment: asset files, change events, the change log in
@@ -459,6 +462,7 @@ index/  models/      built locally, git-ignored (the index holds your notes' ful
 | `pip` can't resolve `onnxruntime` | Your Python is likely too new for a fastembed wheel yet — use Python 3.11–3.13. |
 | Model errors on an offline machine | Searches load models from `./models` only. Run `build_index.py` once while online. |
 | `No module named 'mcp.server.fastmcp'` | You have MCP SDK 2.x. Reinstall with `pip install "mcp<2"` (pinned in requirements). |
+| `No module named 'fastapi'` | The HTTP service runs on FastAPI and uvicorn: run `make install` (or `.venv/bin/pip install -r requirements.txt`). When Agent-smith starts Source, it uses Source's own `.venv`, so install there; the message then appears only in Agent-smith's `logs/source-<name>.log`, while the dashboard shows the vault as "starting" and it never comes up. |
 | `externally-managed-environment` | You ran system `pip`. Use `.venv/bin/pip`. |
 | Agent doesn't use the tool | Check `claude mcp list`, then ask explicitly: "search my notes for …". |
 | Results look outdated | Rebuild the index and reconnect the MCP server. |
