@@ -28,14 +28,14 @@ digraph FixCI {
         shape=parallelogram, label="Pick PR + read failures", language="python", max_retries=0, timeout="5m",
         script="
 import json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
-OWNER, NAME = '{{ inputs.repo_owner }}', '{{ inputs.repo_name }}'
+OWNER, NAME = {{ inputs.repo_owner }}, {{ inputs.repo_name }}
 API = 'https://api.github.com/repos/' + OWNER + '/' + NAME
-RAW_PR = '{{ inputs.pr }}'.strip()
-AUTHORS = set(a.strip().lower() for a in '{{ inputs.pr_authors }}'.split(',') if a.strip())
-PREFIX = '{{ inputs.branch_prefix }}'
-MAX_ROUNDS = int('{{ inputs.max_rounds }}')
-IGNORED = set(c.strip().lower() for c in '{{ inputs.ignore_checks }}'.split(',') if c.strip())
-SONAR = '{{ inputs.sonar_project }}'
+RAW_PR = {{ inputs.pr }}.strip()
+AUTHORS = set(a.strip().lower() for a in {{ inputs.pr_authors }}.split(',') if a.strip())
+PREFIX = {{ inputs.branch_prefix }}
+MAX_ROUNDS = int({{ inputs.max_rounds }})
+IGNORED = set(c.strip().lower() for c in {{ inputs.ignore_checks }}.split(',') if c.strip())
+SONAR = {{ inputs.sonar_project }}
 MARK = '<!-- fabro-fix-ci -->'
 FAILING = ('failure', 'timed_out', 'startup_failure')
 D = '/tmp/fabro'
@@ -299,7 +299,7 @@ print(report[:2500])
 
     install [
         shape=parallelogram, label="Install", max_retries=0, timeout="10m",
-        script="{{ inputs.install_command }}"
+        script="eval {{ inputs.install_command }}"
     ]
 
     // ------------------------------------------------------------------
@@ -381,12 +381,12 @@ Finish with a short summary: the root cause, the fix, and what you could not ver
 import json, os, shlex, subprocess, sys
 D = '/tmp/fabro'
 NL = chr(10)
-MAX_FIXES = int('{{ inputs.max_fix_attempts }}')
-INSTALL = '''{{ inputs.install_command }}'''.strip()
-LINT = '''{{ inputs.lint_command }}'''.strip()
-TESTS = '''{{ inputs.test_command }}'''.strip()
-PREFIXES = tuple(p.strip() for p in '{{ inputs.protected_prefixes }}'.split(',') if p.strip())
-FILES = set(p.strip() for p in '{{ inputs.protected_files }}'.split(',') if p.strip())
+MAX_FIXES = int({{ inputs.max_fix_attempts }})
+INSTALL = {{ inputs.install_command }}.strip()
+LINT = {{ inputs.lint_command }}.strip()
+TESTS = {{ inputs.test_command }}.strip()
+PREFIXES = tuple(p.strip() for p in {{ inputs.protected_prefixes }}.split(',') if p.strip())
+FILES = set(p.strip() for p in {{ inputs.protected_files }}.split(',') if p.strip())
 def run(cmd):
     p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     return p.returncode, p.stdout
@@ -483,7 +483,7 @@ sys.exit(1)
         shape=parallelogram, label="Push to the PR branch", language="python", goal_gate=true, max_retries=0, timeout="5m",
         script="
 import json, os, subprocess, sys, urllib.request
-OWNER, NAME = '{{ inputs.repo_owner }}', '{{ inputs.repo_name }}'
+OWNER, NAME = {{ inputs.repo_owner }}, {{ inputs.repo_name }}
 D = '/tmp/fabro'
 NL = chr(10)
 def refuse(msg):

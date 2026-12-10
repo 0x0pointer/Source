@@ -30,13 +30,13 @@ digraph IssueToPR {
         shape=parallelogram, label="Check issue approval", language="python", max_retries=0, timeout="2m",
         script="
 import json, os, sys, urllib.parse, urllib.request
-REPO_OWNER, REPO_NAME = '{{ inputs.repo_owner }}', '{{ inputs.repo_name }}'
-RAW_NUMBER = '{{ inputs.issue }}'.strip()
-LABEL = '{{ inputs.approval_label }}'
-CLAIM = '{{ inputs.in_progress_label }}'
-BUILT = '{{ inputs.built_label }}'
-FAILED = '{{ inputs.failed_label }}'
-MAINTAINERS = set(m.strip().lower() for m in '{{ inputs.maintainers }}'.split(',') if m.strip())
+REPO_OWNER, REPO_NAME = {{ inputs.repo_owner }}, {{ inputs.repo_name }}
+RAW_NUMBER = {{ inputs.issue }}.strip()
+LABEL = {{ inputs.approval_label }}
+CLAIM = {{ inputs.in_progress_label }}
+BUILT = {{ inputs.built_label }}
+FAILED = {{ inputs.failed_label }}
+MAINTAINERS = set(m.strip().lower() for m in {{ inputs.maintainers }}.split(',') if m.strip())
 class Refused(Exception):
     pass
 def refuse(msg):
@@ -172,7 +172,7 @@ print('title:', issue['title'])
 
     install [
         shape=parallelogram, label="Install", max_retries=0, timeout="10m",
-        script="{{ inputs.install_command }}"
+        script="eval {{ inputs.install_command }}"
     ]
 
     // ------------------------------------------------------------------
@@ -373,16 +373,16 @@ Finish with a short summary: what you changed, which test covers each acceptance
 import os, re, shlex, shutil, subprocess, sys
 D = '/tmp/fabro'
 NL = chr(10)
-FIRST_FIXES = int('{{ inputs.first_fix_attempts }}')
-MAX_FIXES = int('{{ inputs.max_fix_attempts }}')
-MAX_STANDARD_LINES = int('{{ inputs.max_standard_review_lines }}')
-SENSITIVE = [s.strip().lower() for s in '{{ inputs.sensitive_paths }}'.split(',') if s.strip()]
-INSTALL = '''{{ inputs.install_command }}'''.strip()
-LINT = '''{{ inputs.lint_command }}'''.strip()
-TESTS = '''{{ inputs.test_command }}'''.strip()
-PREFIXES = tuple(p.strip() for p in '{{ inputs.protected_prefixes }}'.split(',') if p.strip())
-FILES = set(p.strip() for p in '{{ inputs.protected_files }}'.split(',') if p.strip())
-TESTS_DIR = '{{ inputs.tests_dir }}'.strip()
+FIRST_FIXES = int({{ inputs.first_fix_attempts }})
+MAX_FIXES = int({{ inputs.max_fix_attempts }})
+MAX_STANDARD_LINES = int({{ inputs.max_standard_review_lines }})
+SENSITIVE = [s.strip().lower() for s in {{ inputs.sensitive_paths }}.split(',') if s.strip()]
+INSTALL = {{ inputs.install_command }}.strip()
+LINT = {{ inputs.lint_command }}.strip()
+TESTS = {{ inputs.test_command }}.strip()
+PREFIXES = tuple(p.strip() for p in {{ inputs.protected_prefixes }}.split(',') if p.strip())
+FILES = set(p.strip() for p in {{ inputs.protected_files }}.split(',') if p.strip())
+TESTS_DIR = {{ inputs.tests_dir }}.strip()
 # 'none' means the repository has no test directory: nothing counts as a test file.
 IS_TEST = (lambda f: False) if TESTS_DIR.lower() == 'none' else (lambda f: f.startswith(TESTS_DIR))
 # Added code containing one of these gets a security review after the code review.
@@ -763,7 +763,7 @@ Each blocking finding must be actionable by an engineer who reads only that find
 import json, os, shutil, subprocess, sys
 D = '/tmp/fabro'
 NL = chr(10)
-MAX_ROUNDS = int('{{ inputs.max_review_rounds }}')
+MAX_ROUNDS = int({{ inputs.max_review_rounds }})
 def run(cmd, env=None):
     p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=env)
     return p.returncode, p.stdout
@@ -935,10 +935,10 @@ Finish with a short summary: what the feedback asked for, what you changed (incl
         shape=parallelogram, label="Release the issue", language="python", max_retries=0, timeout="2m",
         script="
 import json, os, urllib.parse, urllib.request
-REPO_OWNER, REPO_NAME = '{{ inputs.repo_owner }}', '{{ inputs.repo_name }}'
-CLAIM = '{{ inputs.in_progress_label }}'
-BUILT = '{{ inputs.built_label }}'
-FAILED = '{{ inputs.failed_label }}'
+REPO_OWNER, REPO_NAME = {{ inputs.repo_owner }}, {{ inputs.repo_name }}
+CLAIM = {{ inputs.in_progress_label }}
+BUILT = {{ inputs.built_label }}
+FAILED = {{ inputs.failed_label }}
 D = '/tmp/fabro'
 token = os.environ.get('GITHUB_TOKEN') or ''
 try:
