@@ -4,3 +4,5 @@ mcp>=1.2,<2
 numpy
 pypdf
 pytest>=8
+fastapi>=0.135.1   # serve_http.py
+uvicorn>=0.31.1    # serve_http.py

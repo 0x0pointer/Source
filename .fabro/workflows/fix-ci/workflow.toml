@@ -38,7 +38,7 @@ repo_description = "Source, a local and offline hybrid search over a folder of M
 repo_rules = "The source/ directory is the sample notes vault that the tool indexes, not program code: change it only when the issue is about the sample notes. Never commit index/ or models/. Tests must keep running without fastembed and without a model download, so use the fake embedder as tests/test_chunking.py does."
 # Shell commands. install_command also runs as the first step of every run.
 # lint_command may be "none".
-install_command = "pip install -q numpy pytest pypdf mcp"
+install_command = "pip install -q numpy pytest pypdf mcp fastapi uvicorn"
 lint_command = "none"
 test_command = "python3 -m pytest -q"
 # Told to the agents: what can and cannot be run in the sandbox.

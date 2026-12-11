@@ -13,6 +13,8 @@ dependencies = [
     "numpy",
     "mcp>=1.2,<2",
     "pypdf",
+    "fastapi>=0.135.1",
+    "uvicorn>=0.31.1",
 ]
 
 [project.optional-dependencies]
@@ -23,9 +25,11 @@ dev = ["pytest>=8", "pytest-cov>=5"]
 source-build = "build_index:main"
 source-http = "serve_http:main"
 source-query = "query:main"
+source-assets = "assets:main"
 
 [tool.setuptools]
-py-modules = ["source_rag", "build_index", "query", "mcp_server", "serve_http", "eval_retrieval"]
+py-modules = ["source_rag", "build_index", "query", "mcp_server", "serve_http", "eval_retrieval",
+              "assets", "asset_model", "proposals"]
 
 [tool.pytest.ini_options]
 addopts = "-q"

@@ -2,3 +2,5 @@ fastembed>=0.7
 numpy
 mcp>=1.2,<2
 pypdf   # only for build_index.py --ext .pdf
+fastapi>=0.135.1   # serve_http.py
+uvicorn>=0.31.1    # serve_http.py

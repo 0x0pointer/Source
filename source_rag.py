@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -435,6 +436,7 @@ class Index:
         if not db_path.exists():
             raise SystemExit(f"index not found: {db_path} (run build_index.py on the host)")
         self.con = sqlite3.connect(_read_only_uri(db_path), uri=True, check_same_thread=False)
+        self._con_lock = threading.Lock()   # one connection, several request threads
         self.meta = {k: json.loads(v) for k, v in self.con.execute("SELECT key, value FROM meta")}
         rows = self.con.execute("SELECT id, path, heading, text, tags, emb FROM chunks ORDER BY id").fetchall()
         self.rows = [(r[0], r[1], r[2], r[3], r[4] or "") for r in rows]
@@ -461,9 +463,10 @@ class Index:
             return []
         fts_q = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
         try:
-            return [r[0] for r in self.con.execute(
-                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?",
-                (fts_q, k))]
+            with self._con_lock:
+                return [r[0] for r in self.con.execute(
+                    "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?",
+                    (fts_q, k))]
         except sqlite3.OperationalError:
             return []
 
@@ -526,11 +529,13 @@ class Index:
         return self._one_hit_per_section(ranked, k)
 
     def list_notes(self):
-        return [{"path": p, "chunks": n} for p, n in
-                self.con.execute("SELECT path, COUNT(*) FROM chunks GROUP BY path ORDER BY path")]
+        with self._con_lock:
+            return [{"path": p, "chunks": n} for p, n in
+                    self.con.execute("SELECT path, COUNT(*) FROM chunks GROUP BY path ORDER BY path")]
 
     def read_note(self, path: str) -> str:
-        rows = self.con.execute("SELECT heading, text FROM chunks WHERE path = ? ORDER BY id", (path,)).fetchall()
+        with self._con_lock:
+            rows = self.con.execute("SELECT heading, text FROM chunks WHERE path = ? ORDER BY id", (path,)).fetchall()
         if not rows:
             raise ValueError(f"no note {path!r}; use list_notes")
         parts, last = [], None

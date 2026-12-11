@@ -1,0 +1,502 @@
+{
+ "calls": [
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    [
+     {
+      "description": "desc",
+      "evidence": "proof",
+      "id": "f-1",
+      "severity": "high",
+      "target": "https://payments.example/search",
+      "title": "SQL injection in search"
+     }
+    ]
+   ],
+   "function": "project_sarif",
+   "kwargs": {},
+   "result": {
+    "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+    "runs": [
+     {
+      "results": [
+       {
+        "level": "error",
+        "locations": [
+         {
+          "physicalLocation": {
+           "artifactLocation": {
+            "uri": "https://payments.example/search"
+           }
+          }
+         }
+        ],
+        "message": {
+         "markdown": "- Finding ID: f-1\n- Engagement target: https://payments.example\n\n## Description\ndesc\n\n## Evidence\nproof",
+         "text": "SQL injection in search"
+        },
+        "partialFingerprints": {
+         "agentSmithFindingId/v1": "sess-1:f-1"
+        },
+        "properties": {
+         "findingId": "f-1",
+         "noteId": "smith-sess-1-finding-f-1",
+         "sessionId": "sess-1",
+         "severity": "high",
+         "tags": [
+          "agent-smith",
+          "finding",
+          "high"
+         ],
+         "title": "smith finding: SQL injection in search"
+        },
+        "ruleId": "agent-smith/finding",
+        "ruleIndex": 0
+       }
+      ],
+      "tool": {
+       "driver": {
+        "informationUri": "https://github.com/0x0pointer/Agent-smith",
+        "name": "agent-smith",
+        "rules": [
+         {
+          "id": "agent-smith/finding",
+          "shortDescription": {
+           "text": "agent-smith finding"
+          }
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "version": "2.1.0"
+   }
+  },
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    [
+     {
+      "description": "desc",
+      "evidence": "proof",
+      "id": "f-1",
+      "severity": "high",
+      "target": "https://payments.example/search",
+      "title": "SQL injection in search"
+     },
+     {
+      "id": "f-2",
+      "severity": "low",
+      "target": "payments.example:443",
+      "title": "Missing header"
+     }
+    ]
+   ],
+   "function": "project_sarif",
+   "kwargs": {
+    "asset": "payments-api"
+   },
+   "result": {
+    "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+    "runs": [
+     {
+      "results": [
+       {
+        "level": "error",
+        "locations": [
+         {
+          "physicalLocation": {
+           "artifactLocation": {
+            "uri": "https://payments.example/search"
+           }
+          }
+         }
+        ],
+        "message": {
+         "markdown": "- Finding ID: f-1\n- Engagement target: https://payments.example\n\n## Description\ndesc\n\n## Evidence\nproof",
+         "text": "SQL injection in search"
+        },
+        "partialFingerprints": {
+         "agentSmithFindingId/v1": "sess-1:f-1"
+        },
+        "properties": {
+         "asset": "payments-api",
+         "findingId": "f-1",
+         "noteId": "smith-sess-1-finding-f-1",
+         "sessionId": "sess-1",
+         "severity": "high",
+         "tags": [
+          "agent-smith",
+          "finding",
+          "high"
+         ],
+         "title": "smith finding: SQL injection in search"
+        },
+        "ruleId": "agent-smith/finding",
+        "ruleIndex": 0
+       },
+       {
+        "level": "note",
+        "locations": [
+         {
+          "logicalLocations": [
+           {
+            "fullyQualifiedName": "payments.example:443"
+           }
+          ]
+         }
+        ],
+        "message": {
+         "markdown": "- Finding ID: f-2\n- Engagement target: https://payments.example",
+         "text": "Missing header"
+        },
+        "partialFingerprints": {
+         "agentSmithFindingId/v1": "sess-1:f-2"
+        },
+        "properties": {
+         "asset": "payments-api",
+         "findingId": "f-2",
+         "noteId": "smith-sess-1-finding-f-2",
+         "sessionId": "sess-1",
+         "severity": "low",
+         "tags": [
+          "agent-smith",
+          "finding",
+          "low"
+         ],
+         "title": "smith finding: Missing header"
+        },
+        "ruleId": "agent-smith/finding",
+        "ruleIndex": 0
+       }
+      ],
+      "tool": {
+       "driver": {
+        "informationUri": "https://github.com/0x0pointer/Agent-smith",
+        "name": "agent-smith",
+        "rules": [
+         {
+          "id": "agent-smith/finding",
+          "shortDescription": {
+           "text": "agent-smith finding"
+          }
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "version": "2.1.0"
+   }
+  },
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    [
+     {
+      "description": "desc",
+      "id": "f-1",
+      "severity": "high",
+      "title": "SQL injection in search"
+     }
+    ]
+   ],
+   "function": "project_sarif",
+   "kwargs": {
+    "asset": "payments-api"
+   },
+   "result": {
+    "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+    "runs": [
+     {
+      "results": [
+       {
+        "level": "error",
+        "locations": [
+         {
+          "physicalLocation": {
+           "artifactLocation": {
+            "uri": "https://payments.example"
+           }
+          }
+         }
+        ],
+        "message": {
+         "markdown": "- Finding ID: f-1\n- Engagement target: https://payments.example\n\n## Description\ndesc",
+         "text": "SQL injection in search"
+        },
+        "partialFingerprints": {
+         "agentSmithFindingId/v1": "sess-1:f-1"
+        },
+        "properties": {
+         "asset": "payments-api",
+         "findingId": "f-1",
+         "noteId": "smith-sess-1-finding-f-1",
+         "sessionId": "sess-1",
+         "severity": "high",
+         "tags": [
+          "agent-smith",
+          "finding",
+          "high"
+         ],
+         "title": "smith finding: SQL injection in search"
+        },
+        "ruleId": "agent-smith/finding",
+        "ruleIndex": 0
+       }
+      ],
+      "tool": {
+       "driver": {
+        "informationUri": "https://github.com/0x0pointer/Agent-smith",
+        "name": "agent-smith",
+        "rules": [
+         {
+          "id": "agent-smith/finding",
+          "shortDescription": {
+           "text": "agent-smith finding"
+          }
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "version": "2.1.0"
+   }
+  },
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    [
+     {
+      "description": "desc",
+      "id": "f-1",
+      "severity": "high",
+      "status": "false_positive",
+      "title": "SQL injection in search"
+     }
+    ]
+   ],
+   "function": "project_sarif",
+   "kwargs": {
+    "asset": "payments-api"
+   },
+   "result": {
+    "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+    "runs": [
+     {
+      "results": [
+       {
+        "level": "none",
+        "locations": [
+         {
+          "physicalLocation": {
+           "artifactLocation": {
+            "uri": "https://payments.example"
+           }
+          }
+         }
+        ],
+        "message": {
+         "markdown": "- Status: retracted in agent-smith (false positive or archived)\n- Finding ID: f-1\n- Engagement target: https://payments.example\n\n## Description\ndesc",
+         "text": "SQL injection in search"
+        },
+        "partialFingerprints": {
+         "agentSmithFindingId/v1": "sess-1:f-1"
+        },
+        "properties": {
+         "findingId": "f-1",
+         "noteId": "smith-sess-1-finding-f-1",
+         "sessionId": "sess-1",
+         "severity": "high",
+         "status": "retracted",
+         "tags": [
+          "agent-smith",
+          "finding",
+          "retracted"
+         ],
+         "title": "smith finding: SQL injection in search"
+        },
+        "ruleId": "agent-smith/finding",
+        "ruleIndex": 0
+       }
+      ],
+      "tool": {
+       "driver": {
+        "informationUri": "https://github.com/0x0pointer/Agent-smith",
+        "name": "agent-smith",
+        "rules": [
+         {
+          "id": "agent-smith/finding",
+          "shortDescription": {
+           "text": "agent-smith finding"
+          }
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "version": "2.1.0"
+   }
+  },
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    [
+     {
+      "description": "desc",
+      "id": "f-1",
+      "severity": "low",
+      "title": "SQL injection in search"
+     }
+    ]
+   ],
+   "function": "project_sarif",
+   "kwargs": {
+    "asset": "payments-api"
+   },
+   "result": {
+    "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+    "runs": [
+     {
+      "results": [
+       {
+        "level": "note",
+        "locations": [
+         {
+          "physicalLocation": {
+           "artifactLocation": {
+            "uri": "https://payments.example"
+           }
+          }
+         }
+        ],
+        "message": {
+         "markdown": "- Finding ID: f-1\n- Engagement target: https://payments.example\n\n## Description\ndesc",
+         "text": "SQL injection in search"
+        },
+        "partialFingerprints": {
+         "agentSmithFindingId/v1": "sess-1:f-1"
+        },
+        "properties": {
+         "asset": "payments-api",
+         "findingId": "f-1",
+         "noteId": "smith-sess-1-finding-f-1",
+         "sessionId": "sess-1",
+         "severity": "low",
+         "tags": [
+          "agent-smith",
+          "finding",
+          "low"
+         ],
+         "title": "smith finding: SQL injection in search"
+        },
+        "ruleId": "agent-smith/finding",
+        "ruleIndex": 0
+       }
+      ],
+      "tool": {
+       "driver": {
+        "informationUri": "https://github.com/0x0pointer/Agent-smith",
+        "name": "agent-smith",
+        "rules": [
+         {
+          "id": "agent-smith/finding",
+          "shortDescription": {
+           "text": "agent-smith finding"
+          }
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "version": "2.1.0"
+   }
+  },
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    []
+   ],
+   "function": "project_notes",
+   "kwargs": {
+    "asset": "payments-api",
+    "finding": {
+     "archived_at": "x",
+     "description": "desc",
+     "id": "f-1",
+     "severity": "high",
+     "title": "SQL injection in search"
+    },
+    "kind": "finding"
+   },
+   "result": [
+    {
+     "id": "smith-sess-1-finding-f-1",
+     "tags": [
+      "agent-smith",
+      "finding",
+      "retracted"
+     ],
+     "text": "# Finding \u2014 SQL injection in search\n\n- Status: retracted in agent-smith (false positive or archived)\n- Target: https://payments.example\n- Severity: high\n- Finding ID: f-1\n\n## Description\ndesc\n",
+     "title": "smith finding: SQL injection in search"
+    }
+   ]
+  },
+  {
+   "args": [
+    {
+     "id": "sess-1",
+     "target": "https://payments.example"
+    },
+    []
+   ],
+   "function": "project_notes",
+   "kwargs": {
+    "asset": "payments-api",
+    "finding": {
+     "description": "desc",
+     "id": "f-1",
+     "severity": "critical",
+     "title": "SQL injection in search"
+    },
+    "kind": "finding"
+   },
+   "result": [
+    {
+     "asset": "payments-api",
+     "id": "smith-sess-1-finding-f-1",
+     "tags": [
+      "agent-smith",
+      "finding",
+      "critical"
+     ],
+     "text": "# Finding \u2014 SQL injection in search\n\n- Target: https://payments.example\n- Severity: critical\n- Finding ID: f-1\n\n## Description\ndesc\n",
+     "title": "smith finding: SQL injection in search"
+    }
+   ]
+  }
+ ]
+}
