@@ -48,6 +48,8 @@ MCP_NAME = INSTANCE
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"   # 384-dim, ~64 MB, fast on CPU
 DEFAULT_RERANKER = "Xenova/ms-marco-MiniLM-L-6-v2"   # cross-encoder, ~80 MB; "none" disables
 RERANK_POOL = 20      # how many fused candidates the reranker re-scores
+SCORED_BY_RERANK = "rerank"   # a hit's score is the cross-encoder's relevance score
+SCORED_BY_FUSION = "fusion"   # a hit's score is rank fusion x 1000: a position, not relevance
 
 SKIP_DIRS = {".obsidian", ".git", ".venv", "venv", "env", "site-packages",
              "__pycache__", "node_modules", ".trash", ".DS_Store"}
@@ -494,7 +496,8 @@ class Index:
         order = sorted(range(len(cands)), key=lambda j: -rs[j])
         return [(cands[j], round(rs[j], 2)) for j in order]
 
-    def _one_hit_per_section(self, ranked: list[tuple[int, float]], k: int) -> list[dict]:
+    def _one_hit_per_section(self, ranked: list[tuple[int, float]], k: int,
+                             scored_by: str = SCORED_BY_FUSION) -> list[dict]:
         """A long section is stored as several chunks, and returning two halves of the same
         section wastes a result slot (and tokens). Keep the best-ranked one."""
         out, seen = [], set()
@@ -504,17 +507,27 @@ class Index:
                 continue
             seen.add(key)
             out.append({"path": self.rows[i][1], "heading": self.rows[i][2], "score": s,
-                        "text": self.rows[i][3], "tags": self.rows[i][4]})
+                        "text": self.rows[i][3], "tags": self.rows[i][4], "scored_by": scored_by})
             if len(out) >= k:
                 break
         return out
 
     def search(self, q: str, k: int = 3, mode: str = "hybrid", path_filter: str | None = None,
-               rerank: bool = True, tags: list[str] | None = None):
+               rerank: bool = True, tags: list[str] | None = None,
+               min_score: float | None = None):
         """Stage 1: vector + keyword candidates, fused with Reciprocal Rank Fusion.
         Stage 2 (if a reranker is installed): cross-encoder re-scores the top RERANK_POOL.
         path_filter keeps only notes whose path contains it; tags keeps only chunks whose
-        frontmatter tags include ALL of the requested tags."""
+        frontmatter tags include ALL of the requested tags.
+
+        Every hit says how its score was made: "scored_by" is "rerank" (the cross-encoder's
+        relevance score for this query) or "fusion" (rank fusion x 1000: a position, which says
+        nothing about relevance). The two are on different scales and must not be compared.
+
+        min_score is a relevance floor: hits the reranker scored below it are dropped, so a
+        query the vault has no answer for returns nothing instead of its k least-bad sections.
+        It needs a relevance score to judge by, so with no reranker (none installed, or
+        rerank=False) it returns nothing at all rather than hits it cannot vouch for."""
         if not self.rows:
             return []
         fused = self._fused(q, max(k * 4, RERANK_POOL), mode)
@@ -524,9 +537,13 @@ class Index:
 
         if rerank and self.reranker and cands:
             ranked = self._reranked(q, cands[:max(RERANK_POOL, k)])
-        else:
-            ranked = [(i, round(fused[i] * 1000, 2)) for i in cands]
-        return self._one_hit_per_section(ranked, k)
+            if min_score is not None:
+                ranked = [(i, s) for i, s in ranked if s >= min_score]
+            return self._one_hit_per_section(ranked, k, SCORED_BY_RERANK)
+        if min_score is not None:
+            return []
+        ranked = [(i, round(fused[i] * 1000, 2)) for i in cands]
+        return self._one_hit_per_section(ranked, k, SCORED_BY_FUSION)
 
     def list_notes(self):
         with self._con_lock:

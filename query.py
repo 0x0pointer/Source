@@ -20,6 +20,8 @@ def main(argv=None):
     ap.add_argument("--path", help="only notes whose path contains this")
     ap.add_argument("--tag", action="append", help="only chunks with this frontmatter tag (repeat = all of them)")
     ap.add_argument("--no-rerank", action="store_true", help="skip the cross-encoder (faster, less precise)")
+    ap.add_argument("--min-score", type=float, default=None,
+                    help="drop hits the reranker scored below this (no reranker: no hits)")
     ap.add_argument("--db", default=str(R.DEFAULT_DB))
     ap.add_argument("--list", action="store_true", help="list indexed notes")
     a = ap.parse_args(argv)
@@ -32,7 +34,8 @@ def main(argv=None):
     if not a.query:
         ap.error("give a query or --list")
 
-    hits = idx.search(" ".join(a.query), a.k, a.mode, a.path, rerank=not a.no_rerank, tags=a.tag)
+    hits = idx.search(" ".join(a.query), a.k, a.mode, a.path, rerank=not a.no_rerank, tags=a.tag,
+                      min_score=a.min_score)
     if not hits:
         print("no matches")
         return

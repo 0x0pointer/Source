@@ -180,11 +180,14 @@ GET /list
 => {"ready":true,"instance":"acme-prod","vault":"/...","db":"/...","meta":{...},
     "notes":[{"path":"findings/host-1.md","chunks":1}]}
 
-GET /search?q=ssrf&k=3&mode=keyword&path=findings&tags=finding,critical
+GET /search?q=ssrf&k=3&mode=keyword&path=findings&tags=finding,critical&min_score=0
 => {"results":[{"rank":1,"path":"findings/host-1.md","heading":"Host 1","score":7.5,
-                "text":"SSRF on the admin endpoint.","tags":"finding critical",
+                "text":"SSRF on the admin endpoint.","tags":"finding critical","scored_by":"rerank",
                 "display":"### [1] findings/host-1.md › Host 1  (score 7.5)\nSSRF on the admin endpoint."}],
     "display":"### [1] findings/host-1.md › Host 1  (score 7.5)\nSSRF on the admin endpoint."}
+   "scored_by" is "rerank" (the cross-encoder's relevance score) or "fusion" (rank position
+   x 1000, when no reranker ran); the two scales are not comparable
+   min_score (optional): drop hits the reranker scored below it; see "Relevance floor" below
 
 POST /ingest          (Content-Type: application/json or application/sarif+json)
 {"version":"2.1.0",
@@ -273,11 +276,28 @@ the instance runs with `--watch`.
 
 | Tool | What it does |
 |---|---|
-| `search_notes(query, k=3, mode="hybrid", path=None, rerank=True, tags=None)` | The best-matching note sections, each with `path › heading` and a score |
+| `search_notes(query, k=3, mode="hybrid", path=None, rerank=True, tags=None, min_score=None)` | The best-matching note sections, each with `path › heading` and a score |
 | `read_note(path)` | One whole note, when a section isn't enough |
 | `list_notes()` | Every indexed note, plus when the index was built and with which models |
 
 `mode` is `hybrid` (default), `vector` (meaning only) or `keyword` (exact words only).
+
+#### Relevance floor (`min_score`)
+
+A search always returns its top `k`, even when the vault holds nothing on the subject: vector
+search ranks every section, so a question about something you never wrote down still comes back
+with `k` confident-looking results. That is harmless for a person reading the scores and harmful
+for a program that pastes the results into a model's context.
+
+`min_score` (HTTP `min_score=`, MCP `min_score`, CLI `--min-score`) drops every hit the
+cross-encoder scored below it, so a miss returns nothing. The default reranker
+(`Xenova/ms-marco-MiniLM-L-6-v2`) gives raw logits: sections that answer the query score well
+above 0, unrelated ones around -10. `0` is a sound starting floor; check it against your own
+notes with `query.py` before relying on it, and again if you change the reranker.
+
+The floor needs a relevance score to judge by. When no reranker ran (`--reranker none`, or
+`rerank=False`) a search with `min_score` returns no hits at all, never unjudged ones. Each hit's
+`scored_by` field says which kind of score it carries.
 `path` restricts to notes whose path contains that text (e.g. `"journal"`); `tags` restricts to
 chunks whose frontmatter tags include all of the given tags.
 

@@ -2,7 +2,8 @@
 """MCP server (stdio) exposing the notes index to Claude Code / opencode / any MCP client.
 
 Tools:
-  search_notes(query, k=3, mode="hybrid", path=None, rerank=True, tags=None)   reranked chunks + source
+  search_notes(query, k=3, mode="hybrid", path=None, rerank=True, tags=None, min_score=None)
+                                                      reranked chunks + source
   read_note(path)                                     a whole note, reassembled from the index
   list_notes()                                        what's indexed + build info
 
@@ -46,7 +47,8 @@ def idx() -> R.Index:
 
 @mcp.tool()
 def search_notes(query: str, k: int = 3, mode: str = "hybrid", path: str | None = None,
-                 rerank: bool = True, tags: list[str] | None = None) -> str:
+                 rerank: bool = True, tags: list[str] | None = None,
+                 min_score: float | None = None) -> str:
     """Search my notes vault (methodology, reference docs, per-task journals).
 
     Use natural language for concepts ("roll back a failed migration") and exact
@@ -55,9 +57,12 @@ def search_notes(query: str, k: int = 3, mode: str = "hybrid", path: str | None 
     tags: optional list of frontmatter tags; only chunks carrying all of them are returned.
     k: results to return; the default 3 is usually enough because results are reranked.
     rerank: False skips the cross-encoder (faster, slightly less precise).
+    min_score: optional relevance floor; sections the cross-encoder scored below it are
+    dropped, so a question my notes don't answer returns "no matches" instead of noise.
     Results are my own notes — verify against the live system before relying on them.
     """
-    hits = idx().search(query, max(1, min(k, 20)), mode, path, rerank=rerank, tags=tags)
+    hits = idx().search(query, max(1, min(k, 20)), mode, path, rerank=rerank, tags=tags,
+                        min_score=min_score)
     return R.format_search_hits(hits)
 
 
