@@ -162,6 +162,54 @@ def test_build_and_search(tmp_path):
     assert isinstance(idx.search("locale", k=3, mode="hybrid", rerank=False), list)
 
 
+class FakeReranker:
+    """Scores a section by how many of the query's words it holds: 5.0 each, -9.0 for none."""
+
+    def scores(self, query, docs):
+        words = query.lower().split()
+        return [sum(5.0 for w in words if w in d.lower()) or -9.0 for d in docs]
+
+
+def _reranked_index(tmp_path):
+    fake = FakeEmbedder()
+    db = tmp_path / "idx.sqlite"
+    R.build(_vault(tmp_path), db, "fake", {".md"}, tmp_path / "models",
+            log=lambda *a: None, reranker="none", embedder=fake)
+    idx = R.Index(db, embedder=fake)
+    idx.reranker = FakeReranker()
+    return idx
+
+
+def test_hits_say_how_their_score_was_made(tmp_path):
+    idx = _reranked_index(tmp_path)
+    assert {h["scored_by"] for h in idx.search("locale", k=3)} == {"rerank"}
+    assert {h["scored_by"] for h in idx.search("locale", k=3, rerank=False)} == {"fusion"}
+    idx.reranker = None
+    assert {h["scored_by"] for h in idx.search("locale", k=3)} == {"fusion"}
+
+
+def test_min_score_drops_hits_the_reranker_scored_below_the_floor(tmp_path):
+    idx = _reranked_index(tmp_path)
+    unfloored = idx.search("locale", k=5)
+    assert len(unfloored) > 1 and unfloored[-1]["score"] < 0    # top-k pads with irrelevant sections
+    kept = idx.search("locale", k=5, min_score=0)
+    assert kept and all(h["score"] >= 0 and "locale" in h["text"].lower() for h in kept)
+    assert len(kept) < len(unfloored)
+    assert idx.search("locale", k=5, min_score=5.0) == kept     # the floor itself is kept
+    # a query the vault has no answer for: nothing, not the k least-bad sections
+    assert idx.search("kubernetes", k=5) != []
+    assert idx.search("kubernetes", k=5, min_score=0) == []
+
+
+def test_min_score_without_a_relevance_score_returns_nothing(tmp_path):
+    idx = _reranked_index(tmp_path)
+    assert idx.search("locale", k=3, rerank=False) != []
+    assert idx.search("locale", k=3, rerank=False, min_score=0) == []
+    idx.reranker = None
+    assert idx.search("locale", k=3) != []
+    assert idx.search("locale", k=3, min_score=-100) == []
+
+
 def test_build_empty_vault_writes_empty_index_without_embedder(tmp_path, monkeypatch):
     vault = tmp_path / "vault"
     vault.mkdir()

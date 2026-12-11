@@ -59,8 +59,9 @@ class RecordingIndex:
         self.meta = {"built_at": "2026-01-01 00:00:00", "files": 1, "chunks": 1}
         self.calls = []
 
-    def search(self, query, k, mode, path_filter=None, rerank=True, tags=None):
+    def search(self, query, k, mode, path_filter=None, rerank=True, tags=None, **extra):
         self.calls.append({
+            **extra,
             "query": query,
             "k": k,
             "mode": mode,
@@ -212,6 +213,14 @@ def test_search_endpoint_formats_filters_and_validates_params(tmp_path, serve_ht
 
         _, miss = request_json(f"{base_url}/search?q=miss")
         assert miss == {"results": [], "display": "no matches"}
+
+        request_json(f"{base_url}/search?q=needle&min_score=-2.5")
+        assert index.calls[-1]["min_score"] == -2.5
+        request_json(f"{base_url}/search?q=needle&min_score=")
+        assert "min_score" not in index.calls[-1]
+        for bad in ("abc", "nan", "inf", "-inf"):
+            _, refused = request_json(f"{base_url}/search?q=x&min_score={bad}", expect_status=400)
+            assert "min_score" in json.dumps(refused)
 
         request_json(f"{base_url}/search", expect_status=400)
         request_json(f"{base_url}/search?q=   ", expect_status=400)

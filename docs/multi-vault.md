@@ -57,7 +57,7 @@ handler code, so a `/v/<ns>/search` behaves exactly like a single-vault `/search
 | `GET /health` | instance summary: `{mode: "multi", count, namespaces: [{name, files, chunks, ready, rebuilt_at}]}` |
 | `GET /v` | list namespaces: `[{name, files, chunks, ready, rebuilt_at}]` |
 | `POST /v` | create a namespace, body `{"name": "<slug>"}` → `201`; `409` if it exists, `400` for a bad name |
-| `GET /v/<ns>/search` | search that namespace (`q`, `k`, `mode`, `path`, `tags` as in single mode) |
+| `GET /v/<ns>/search` | search that namespace (`q`, `k`, `mode`, `path`, `tags`, `min_score` as in single mode) |
 | `GET /v/<ns>/list` | that namespace's notes |
 | `POST /v/<ns>/ingest` | ingest notes or a SARIF log into that namespace |
 | `POST /v/<ns>/reindex` | rebuild that namespace from its vault folder |

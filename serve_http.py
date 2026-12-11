@@ -4,7 +4,7 @@
 Endpoints:
   GET  /health
   GET  /list
-  GET  /search?q=...&k=...&mode=...&path=...&tags=a,b
+  GET  /search?q=...&k=...&mode=...&path=...&tags=a,b&min_score=...
   GET  /assets          every asset in <vault>/assets/, assessed now; "scan_requested" per asset
   GET  /assets/<slug>   one asset in full: plus plan, scope, obligations, effective answers
   POST /ingest   one of two JSON bodies:
@@ -776,6 +776,16 @@ def answer_search(state: ServiceState, query_string: str) -> Response:
     for raw in params.get("tags", []):
         tags.extend(tag.strip() for tag in raw.split(",") if tag.strip())
     tags = tags or None
+    extra = {}
+    raw_floor = params.get("min_score", [None])[0]
+    if raw_floor not in (None, ""):
+        try:
+            floor = float(raw_floor)
+        except ValueError:
+            floor = math.nan
+        if not math.isfinite(floor):
+            return error_response(HTTPStatus.BAD_REQUEST, "min_score must be a finite number")
+        extra["min_score"] = floor
     # Hold a reader reference across the whole query: a concurrent rebuild may swap the
     # index, but the old one is kept open until this read finishes (deferred close), so a
     # search returns a coherent old-index or post-swap result, never a half-closed one.
@@ -783,7 +793,7 @@ def answer_search(state: ServiceState, query_string: str) -> Response:
     try:
         if index is None:
             return error_response(HTTPStatus.SERVICE_UNAVAILABLE, "index not ready")
-        hits = index.search(query, k, mode, path_filter, rerank=True, tags=tags)
+        hits = index.search(query, k, mode, path_filter, rerank=True, tags=tags, **extra)
     finally:
         state.release_index()
     results = []
