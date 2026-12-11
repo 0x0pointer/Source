@@ -1,8 +1,0 @@
-# What the Fabro sandbox image installs. Regenerate the pinned file with:
-#   uv pip compile --generate-hashes --python-version 3.12 --python-platform linux .fabro/docker/requirements.in -o .fabro/docker/requirements.txt
-mcp>=1.2,<2
-numpy
-pypdf
-pytest>=8
-fastapi>=0.135.1   # serve_http.py
-uvicorn>=0.31.1    # serve_http.py
