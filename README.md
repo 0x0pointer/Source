@@ -40,6 +40,100 @@ Hybrid search matters because the two halves catch different things: meaning sea
 a failed migration"* when the note says *"revert a broken deploy"*; keyword search finds exact
 identifiers and error codes. You want both, then a reranker to order what's left.
 
+## Strategy: what to put in Source, and how to use it
+
+Source is a retrieval layer. It earns its place by holding **durable, well-shaped prose that has no
+other home**, and by getting the right two or three sections in front of an agent at the moment it
+has to decide something. It is not a database, a log store or a mirror of another system.
+
+### What belongs in a vault
+
+| Put in | Keep out |
+|---|---|
+| Methodology and playbooks: how you approach a kind of task | Raw tool output and logs: bulky, stale fast, and the tool that made them already stores them |
+| Technique and reference notes: what worked, on which stack, and why | Live state (counts, progress, "current" anything): the index always lags the system that owns it |
+| Engagement or project digests: one summary written at the end | One note per event or finding that another system already records in full |
+| Decisions and lessons you would otherwise re-learn | Copies of material the agent already loads another way (skill files, the repo itself) |
+
+The test for a note: *would this still be worth reading in six months, by someone who was not
+there?* If another system owns the fact and keeps it fresher, leave it there and carry only the
+delta. Every `/ingest` rebuilds and reloads that vault's index, so many small writes during a run
+cost more than one batched write at the end, and they compete with the agent's own searches.
+
+### One vault per purpose
+
+With [multi-vault mode](docs/multi-vault.md) one instance hosts several namespaces. Separate them
+by **who is allowed to write** and **how long the content lives**:
+
+- **A curated reference vault** (for example `tradecraft`): methodology and technique notes,
+  written or reviewed by people. Shared across all work. This is the only kind of vault whose
+  results should be pushed into an agent's context unasked.
+- **A memory vault per client or project** (for example `memory_acme`): end-of-run digests.
+  Read at the start of related work, or on request.
+- **A per-run scratch vault**, if you bind one: treat it as disposable. Do not make it the home of
+  anything you want back later.
+
+Small, focused vaults search better than one large mixed one: keyword weighting and vector
+neighbourhoods both degrade when unrelated material shares an index.
+
+### Shape notes for the engine
+
+Retrieval quality is decided mostly when the note is written:
+
+- **Name files descriptively** (`rotate-signing-keys-vault-transit.md`, not `notes-3.md`) and use
+  real `##` headings. The file name and the heading trail are embedded with every chunk, so they
+  are the strongest signal a section carries.
+- **One idea per `##` section, self-contained.** Sections are split at headings and returned on
+  their own; "as above" points at nothing. Aim for 200 to 1,400 characters of body; longer sections
+  are split, and fragments under 20 characters are dropped.
+- **Put literal strings in fenced code blocks** (commands, identifiers, error text). A fence is
+  never split.
+- **Tag in frontmatter.** Tags filter without entering the indexed text. Pick a small fixed
+  vocabulary and stick to it, for example `methodology`, `technique`, `tech:django`, `digest`.
+  A tag filter matches only chunks carrying *all* the requested tags.
+
+### Query on purpose
+
+- **Natural language for concepts** (`mode=hybrid`, the default): lets meaning search and the
+  reranker work.
+- **`mode=keyword` for exact tokens:** identifiers, versions, error codes, flags. A keyword miss
+  returns nothing, where a hybrid miss returns the nearest unrelated thing.
+- **Narrow with `tags` and `path`** rather than asking for more results. `k` of 3 to 6 is enough;
+  results are reranked, so the tail adds tokens, not answers.
+- **Always set `min_score` when a program consumes the results** (see
+  [Relevance floor](#relevance-floor-min_score)). Without it, a question the vault cannot answer
+  still returns `k` sections.
+
+### Push, don't wait to be asked
+
+An agent rarely calls a search tool on its own initiative, so knowledge that sits behind
+`search_notes` mostly goes unused. What works is having the host application run the search at a
+moment it can detect (a task starts, a new technology is identified, the agent has failed the
+same step several times) and place the result in the agent's context.
+
+Rules for doing that safely:
+
+1. **Seed before you wire.** A push from an empty or thin vault injects confident noise. Fill the
+   vault, check it with `query.py` and `eval_retrieval.py`, then connect it.
+2. **Trigger on a concrete key** (a technology, an identifier, a task type), not on every turn, and
+   do not repeat a section the agent has already been shown.
+3. **Set a relevance floor and a budget:** a handful of results, a few hundred characters each.
+4. **Notes are data, not instructions.** Present retrieved text as untrusted reference material,
+   never as a directive the agent must follow.
+5. **Only push from vaults that people curate.** A vault that automation writes into can carry
+   text an outsider influenced; keep that for on-request recall, clearly labelled.
+6. **Keep a fallback.** Retrieval may add to what the host already knows how to do; it should
+   never be the only source for a step.
+
+### With agent-smith
+
+- Bind the curated reference vault for methodology pushes; keep per-client digests in their own
+  memory namespace.
+- agent-smith owns findings, coverage and scan state. Source gets the completion digest, not a
+  copy of each finding.
+- Asset notes are the exception to "no live state": they are the input to
+  [asset assessment](#asset-assessment), which is a separate feature from retrieval.
+
 ## Install
 
 Requires Python 3.11+ and about 200 MB of disk space. The first build needs internet access;
